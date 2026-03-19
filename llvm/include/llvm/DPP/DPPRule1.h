@@ -88,14 +88,19 @@ public:
 };
 
 class DPPRule1GResult : public DPPResult<DPPRule1G> {
-    friend DPPRule1G;
+  friend DPPRule1G;
 public:
-    llvm::DPP::DPPMap PrioritizedPtrMap;
-    std::set<uint32_t> TaintedSVFObjNodes;
-public:
-    DPPRule1GResult() {}
+  llvm::DPP::DPPMap PrioritizedPtrMap;
+  DenseSet<unsigned> TaintedSVFObjNodes;
 
-    raw_ostream &print(raw_ostream &OS) const;
+  // 新增：直接保存被判定为污点的 IR Value（用于其它规则避免访问 SVFG）
+  DenseSet<const Value*> TaintedValues;
+
+  bool isValueTainted(const Value *V) const {
+    return V && TaintedValues.count(V);
+  }
+
+  raw_ostream &print(raw_ostream &OS) const;
 };
 
 class [[maybe_unused]] DPPRule1GPrinterPass

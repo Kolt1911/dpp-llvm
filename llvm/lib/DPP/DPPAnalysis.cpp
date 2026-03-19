@@ -8,9 +8,14 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include <cstdlib>
+#include <cstring>
 #include <utility>
 
 #include "llvm/DPP/DPPAnalysis.h"
+#include "llvm/IR/DebugLoc.h"
+#include "llvm/Support/raw_ostream.h"
+
 
 #include "Graphs/SVFG.h"
 #include "SVF-FE/LLVMUtil.h"
@@ -23,6 +28,15 @@ using namespace llvm;
 using namespace llvm::DPP;
 using namespace SVF;
 
+static bool isRule15PrintSafeEnabled() {
+    static int Cached = -1;
+    if (Cached != -1)
+        return Cached;
+    const char *Env = std::getenv("DPP_RULE15_PRINT_SAFE");
+    Cached = (Env && *Env && std::strcmp(Env, "0") != 0) ? 1 : 0;
+    return Cached;
+}
+
 AnalysisKey DPPAnalysis::Key;
 
 const VFGNode* DPPAnalysis::getVFGNodeFromValue(PAG *pag, SVFG *svfg, const Value *val) {
@@ -32,8 +46,8 @@ const VFGNode* DPPAnalysis::getVFGNodeFromValue(PAG *pag, SVFG *svfg, const Valu
 }
 
 ValSet DPPAnalysis::GetCompleteUsers(const Value *Val, SVFG *svfg) {
-    FIFOWorkList<const Value *> worklist;
-    ValSet visited;
+    FIFOWorkList<const Value *> worklist;//这个用svfg做的，有些函数调用可能没有svfg节点
+    ValSet visited;//svfg是产生新值的节点
 
     /// insert the Val in the worklist as we need to check its existence as well
     worklist.push(Val);
@@ -64,32 +78,83 @@ ValSet DPPAnalysis::GetCompleteUsers(const Value *Val, SVFG *svfg) {
 /// get all the pointers pointing to the object pointed by Val
 ValSet DPPAnalysis::getPointersToObject(const Value *Val, SVFG *svfg) {
     ValSet Pointers;
-    NodeID pNodeId = svfg->getPAG()->getObjectNode(Val);
-    const NodeBS& pts = svfg->getPTA()->getRevPts(pNodeId);
-    for (unsigned int pt : pts)
-    {
-        if (!svfg->getPAG()->hasGNode(pt))
-            continue;
+    PAG *P = svfg->getPAG();
+    auto *PTA = svfg->getPTA();
 
-        PAGNode* targetPtr = svfg->getPAG()->getPAGNode(pt);
-        if(targetPtr->hasValue())
-        {
-            //errs() << *targetPtr->getValue() << "\n";
-            Pointers.insert(targetPtr->getValue());
+    auto isRule10KnownAlloc = [&](StringRef Name) {
+    if (Name.empty())
+        return false;
+    //static DPPRule10G Rule10Helper;
+    if (DPP::getKnownAllocNames().contains(Name))
+        return true;
+    static constexpr std::array<StringRef, 4> NewPrefixes{{"_Znwm", "_Znam", "_Znwj", "_Znaj"}};
+    for (StringRef P : NewPrefixes)
+        if (Name.startswith(P))
+        return true;
+    return Name.startswith("operator new");
+    };
+
+
+    // 1) 对于明确的对象定义（安全调用 getObjectNode）
+    //    包括 Alloca、GlobalVariable，以及直接调用已知分配函数的 call 指令
+    if (isa<AllocaInst>(Val) || isa<GlobalVariable>(Val)) {
+        NodeID objNodeId = P->getObjectNode(Val); // 安全：这些 Value 应该有 object node
+        const NodeBS& revPts = PTA->getRevPts(objNodeId);
+        for (NodeID pt : revPts) {
+            if (!P->hasGNode(pt)) continue;
+            PAGNode *targetPtr = P->getPAGNode(pt);
+            if (targetPtr && targetPtr->hasValue()) Pointers.insert(targetPtr->getValue());
+        }
+        return Pointers;
+    }
+
+    // 如果 Val 是 CallInst，且调用的是已知的分配函数（malloc/calloc/mmap/new wrapper）
+    else if (const CallInst *CI = dyn_cast<CallInst>(Val)) {
+        if (const Function *F = CI->getCalledFunction()) {
+            StringRef fname = F->getName();
+            if (isRule10KnownAlloc(fname)) {
+                if (P->hasValueNode(Val)) {
+                    NodeID vNodeId = P->getValueNode(Val);
+                    const NodeBS &pts = PTA->getPts(vNodeId);
+                    for (NodeID objId : pts) {
+                        if (!P->hasGNode(objId)) continue;
+                        PAGNode *ObjNode = P->getPAGNode(objId);
+                        if (ObjNode && ObjNode->hasValue()) Pointers.insert(ObjNode->getValue());
+                    }
+                    return Pointers;
+                }
+            }
         }
     }
+
+    // 2) 对于一般情况，使用 value-node -> pts -> object-node 路径（最安全、不会 abort）
+    else if (P->hasValueNode(Val)) {
+        NodeID vNodeId = P->getValueNode(Val);
+        const NodeBS &pts = PTA->getPts(vNodeId);
+        for (NodeID objId : pts) {
+            if (!P->hasGNode(objId)) continue;
+            PAGNode *ObjNode = P->getPAGNode(objId);
+            if (ObjNode && ObjNode->hasValue()) Pointers.insert(ObjNode->getValue());
+        }
+        return Pointers;
+    }
+
+    // 3) 无任何节点可用，返回空集（安全）
     return Pointers;
 }
 
 std::pair<ValSet, uint32_t> DPPAnalysis::getTotalDataPointers(SVFG *svfg) {
-    ValSet totalDataPointers;
+    ValSet totalDataPointers;//这个是否可以获得基本块数量？我的对象和他的对象数量统计似乎有差异
     auto DPValues = DPP::GetDataPointerInstructions(svfg, true);
     for (auto DPVal: DPValues) {
         //auto Pointers = getPointersToObject(DPVal, svfg);
         auto Pointers = GetCompleteUsers(DPVal, svfg);
         for (auto Item: Pointers) {
-            if (const auto *I = dyn_cast<Instruction>(Item)) {
-                if (I->getOpcode() == Instruction::Load || I->getOpcode() == Instruction::Store) {
+            if (const auto *I = dyn_cast<Instruction>(Item)) {//针对mftwm选出的那个指针，本身就没有store和load
+                if (I->getOpcode() == Instruction::Load || I->getOpcode() == Instruction::Store \
+                || I->getOpcode() == Instruction::Call || I->getOpcode() == Instruction::PHI \
+                || I->getOpcode() == Instruction::GetElementPtr || I->getOpcode() == Instruction::Select \
+                || I->getOpcode() == Instruction::Ret) {
                     totalDataPointers.insert(Item);
                 }
             }
@@ -105,8 +170,11 @@ ValSet DPPAnalysis::getDataPointersToObjects(DPPMap Map, SVFG *svfg) {
         //auto Pointers = getPointersToObject(Val, svfg);
         auto Pointers = GetCompleteUsers(Val, svfg);
         for (auto Ptr: Pointers) {
-            if (const auto *I = dyn_cast<Instruction>(Ptr)) {
-                if (I->getOpcode() == Instruction::Load || I->getOpcode() == Instruction::Store) {
+            if (const auto *I = dyn_cast<Instruction>(Ptr)) {//必须是load或store才能插入，这样算是使用确实没问题
+                if (I->getOpcode() == Instruction::Load || I->getOpcode() == Instruction::Store \
+                || I->getOpcode() == Instruction::Call || I->getOpcode() == Instruction::PHI \
+                || I->getOpcode() == Instruction::GetElementPtr || I->getOpcode() == Instruction::Select \
+                || I->getOpcode() == Instruction::Ret) {
                     totalDataPointers.insert(Ptr);
                 }
             }
@@ -123,7 +191,10 @@ ValSet DPPAnalysis::getDataPointersToObject2(const Value *Val, SVFG *svfg) {
         auto Pointers = GetCompleteUsers(Val, svfg);
         for (auto Ptr: Pointers) {
             if (const auto *I = dyn_cast<Instruction>(Ptr)) {
-                if (I->getOpcode() == Instruction::Load || I->getOpcode() == Instruction::Store) {
+                if (I->getOpcode() == Instruction::Load || I->getOpcode() == Instruction::Store \
+                || I->getOpcode() == Instruction::Call || I->getOpcode() == Instruction::PHI \
+                || I->getOpcode() == Instruction::GetElementPtr || I->getOpcode() == Instruction::Select \
+                || I->getOpcode() == Instruction::Ret) {
                     totalDataPointers.insert(Ptr);
                 }
             }
@@ -165,10 +236,12 @@ DPPAnalysis::Result DPPAnalysis::run(Module &M, AnalysisManager<Module> &AM) {
     PAG *pag = R.SVFParams.pag;
     PTACallGraph *CallGraph = R.SVFParams.CallGraph;
     SVFG *svfg = R.SVFParams.svfg;
+    DDAClient *dda = R.SVFParams.dda;
+    //ContextDDA *ddaContext = R.SVFParams.ddaContext;
 
     LLVM_DEBUG(dbgs() << "Counting total data pointers\n");
     //errs() << "Counting total data pointers\n";
-
+    DPP::initializeAllocWrapperRegistry();
     ValSet AllDataObjects = DPP::GetDataPointerInstructions(svfg, true);
 
     auto objPtrPair = getTotalDataPointers(svfg);
@@ -177,12 +250,28 @@ DPPAnalysis::Result DPPAnalysis::run(Module &M, AnalysisManager<Module> &AM) {
 
     auto ruleNum = DPP::getRuleNum();
 
+    auto getValueContextName = [](const Value *V) -> std::string {
+        if (!V)
+            return "unknown";
+        if (const auto *I = dyn_cast<Instruction>(V)) {
+            if (const Function *F = I->getFunction())
+                return F->getName().str();
+            return "unknown";
+        }
+        if (const auto *A = dyn_cast<Argument>(V)) {
+            if (const Function *F = A->getParent())
+                return F->getName().str();
+            return "unknown";
+        }
+        return "global";
+    };
+
     if (ruleNum.compare("rule1") == 0) {
         auto Rule1Result = AM.getResult<DPPRule1G>(M);
         auto Rule1Set = getDataPointersToObjects(Rule1Result.PrioritizedPtrMap, svfg);
         //auto Rule1Objects = getDataObjects(Rule1Result.PrioritizedPtrMap);
 
-        /// store the load/store instructions in result
+        /// store the load/store instructions in result这个可能是指针的ldr和str，但指针的ldr和str什么时候需要出现？
         Result.FilteredInstructions.insert(Rule1Set.begin(), Rule1Set.end());
 
         totalDataPointers.insert(Rule1Set.begin(), Rule1Set.end());
@@ -210,7 +299,7 @@ DPPAnalysis::Result DPPAnalysis::run(Module &M, AnalysisManager<Module> &AM) {
           auto SVFNode = getVFGNodeFromValue(pag, svfg, Item);
           //errs() << SVFNode->toString() << "\t" << Item.NumRulesFlagObj << "\t"
           //     << Item.NumPointers << "\n";
-          dppLog += SVFNode->toString() + "\n";
+          dppLog += SVFNode->toString() + " | func=" + getValueContextName(Item) + "\n";
           dppLog += "--------------------------------------------------------------\n";
         }
         errs() << dppLog << "\n";
@@ -243,7 +332,7 @@ DPPAnalysis::Result DPPAnalysis::run(Module &M, AnalysisManager<Module> &AM) {
           auto SVFNode = getVFGNodeFromValue(pag, svfg, Item);
           //errs() << SVFNode->toString() << "\t" << Item.NumRulesFlagObj << "\t"
           //     << Item.NumPointers << "\n";
-          dppLog += SVFNode->toString() + "\n";
+          dppLog += SVFNode->toString() + " | func=" + getValueContextName(Item) + "\n";
           dppLog += "--------------------------------------------------------------\n";
         }
         errs() << dppLog << "\n";
@@ -276,7 +365,7 @@ DPPAnalysis::Result DPPAnalysis::run(Module &M, AnalysisManager<Module> &AM) {
           auto SVFNode = getVFGNodeFromValue(pag, svfg, Item);
           //errs() << SVFNode->toString() << "\t" << Item.NumRulesFlagObj << "\t"
           //     << Item.NumPointers << "\n";
-          dppLog += SVFNode->toString() + "\n";
+          dppLog += SVFNode->toString() + " | func=" + getValueContextName(Item) + "\n";
           dppLog += "--------------------------------------------------------------\n";
         }
         errs() << dppLog << "\n";
@@ -304,7 +393,7 @@ DPPAnalysis::Result DPPAnalysis::run(Module &M, AnalysisManager<Module> &AM) {
           auto SVFNode = getVFGNodeFromValue(pag, svfg, Item);
           //errs() << SVFNode->toString() << "\t" << Item.NumRulesFlagObj << "\t"
           //     << Item.NumPointers << "\n";
-          dppLog += SVFNode->toString() + "\n";
+          dppLog += SVFNode->toString() + " | func=" + getValueContextName(Item) + "\n";
           dppLog += "--------------------------------------------------------------\n";
         }
         errs() << dppLog << "\n";
@@ -337,7 +426,7 @@ DPPAnalysis::Result DPPAnalysis::run(Module &M, AnalysisManager<Module> &AM) {
           auto SVFNode = getVFGNodeFromValue(pag, svfg, Item);
           //errs() << SVFNode->toString() << "\t" << Item.NumRulesFlagObj << "\t"
           //     << Item.NumPointers << "\n";
-          dppLog += SVFNode->toString() + "\n";
+          dppLog += SVFNode->toString() + " | func=" + getValueContextName(Item) + "\n";
           dppLog += "--------------------------------------------------------------\n";
         }
         errs() << dppLog << "\n";
@@ -370,7 +459,7 @@ DPPAnalysis::Result DPPAnalysis::run(Module &M, AnalysisManager<Module> &AM) {
           auto SVFNode = getVFGNodeFromValue(pag, svfg, Item);
           //errs() << SVFNode->toString() << "\t" << Item.NumRulesFlagObj << "\t"
           //     << Item.NumPointers << "\n";
-          dppLog += SVFNode->toString() + "\n";
+          dppLog += SVFNode->toString() + " | func=" + getValueContextName(Item) + "\n";
           dppLog += "--------------------------------------------------------------\n";
         }
         errs() << dppLog << "\n";
@@ -404,7 +493,7 @@ DPPAnalysis::Result DPPAnalysis::run(Module &M, AnalysisManager<Module> &AM) {
           auto SVFNode = getVFGNodeFromValue(pag, svfg, Item);
           //errs() << SVFNode->toString() << "\t" << Item.NumRulesFlagObj << "\t"
           //     << Item.NumPointers << "\n";
-          dppLog += SVFNode->toString() + "\n";
+          dppLog += SVFNode->toString() + " | func=" + getValueContextName(Item) + "\n";
           dppLog += "--------------------------------------------------------------\n";
         }
         errs() << dppLog << "\n";
@@ -437,7 +526,7 @@ DPPAnalysis::Result DPPAnalysis::run(Module &M, AnalysisManager<Module> &AM) {
           auto SVFNode = getVFGNodeFromValue(pag, svfg, Item);
           //errs() << SVFNode->toString() << "\t" << Item.NumRulesFlagObj << "\t"
           //     << Item.NumPointers << "\n";
-          dppLog += SVFNode->toString() + "\n";
+          dppLog += SVFNode->toString() + " | func=" + getValueContextName(Item) + "\n";
           dppLog += "--------------------------------------------------------------\n";
         }
         errs() << dppLog << "\n";
@@ -450,6 +539,348 @@ DPPAnalysis::Result DPPAnalysis::run(Module &M, AnalysisManager<Module> &AM) {
         errs() << ruleNum << ":: " << totalDataPointers.size() << "(" << totalDataObjects << ") "
         << Rule9Set.size() << "(" << Rule9Objects.size() << ") " << "\n";
     }
+    else if (ruleNum.compare("rule10") == 0) {
+        auto Rule1Result = AM.getResult<DPPRule1G>(M);
+        auto Rule1Set = getDataPointersToObjects(Rule1Result.PrioritizedPtrMap, svfg);
+
+        auto Rule10Result = AM.getResult<DPPRule10G>(M);
+        /// filter rule 10 这个指令似乎没有对原来的结果产生影响
+        //auto FilteredRule10ResulRut = filterObjects(Rule10Result.PrioritizedPtrMap, Rule1Result.PrioritizedPtrMap);
+        auto Rule10Set = getDataPointersToObjects(Rule10Result.PrioritizedPtrMap, svfg);
+        auto Rule10Objects = getDataObjects(Rule10Result.PrioritizedPtrMap);
+
+        string  dppLog = "";
+
+        for(auto Item: Rule10Objects) {
+          auto LoadStorePtrs = getDataPointersToObject2(Item, svfg);
+          Result.FilteredInstructions.insert(LoadStorePtrs.begin(),
+                                             LoadStorePtrs.end());
+
+          auto SVFNode = getVFGNodeFromValue(pag, svfg, Item);
+          //errs() << SVFNode->toString() << "\t" << Item.NumRulesFlagObj << "\t"
+          //     << Item.NumPointers << "\n";
+          dppLog += SVFNode->toString() + " | func=" + getValueContextName(Item) + "\n";
+          dppLog += "--------------------------------------------------------------\n";
+        }
+        errs() << dppLog << "\n";
+
+        /// store the load/store instructions in result
+        Result.FilteredInstructions.insert(Rule10Set.begin(), Rule10Set.end());
+
+        totalDataPointers.insert(Rule10Set.begin(), Rule10Set.end());
+
+        errs() << ruleNum << ":: " << totalDataPointers.size() << "(" << totalDataObjects << ") "
+        << Rule10Set.size() << "(" << Rule10Objects.size() << ") " << "\n";
+    }
+    else if (ruleNum.compare("rule11") == 0) {
+        //auto Rule1Result = AM.getResult<DPPRule1G>(M);
+        //auto Rule1Set = getDataPointersToObjects(Rule1Result.PrioritizedPtrMap, svfg);
+
+        auto Rule11Result = AM.getResult<DPPRule11G>(M);
+        /// filter rule 10 这个指令似乎没有对原来的结果产生影响
+        //auto FilteredRule10ResulRut = filterObjects(Rule10Result.PrioritizedPtrMap, Rule1Result.PrioritizedPtrMap);
+        auto Rule11Set = getDataPointersToObjects(Rule11Result.PrioritizedPtrMap, svfg);
+        auto Rule11Objects = getDataObjects(Rule11Result.PrioritizedPtrMap);
+
+        string  dppLog = "";
+
+        for(auto Item: Rule11Objects) {
+          auto LoadStorePtrs = getDataPointersToObject2(Item, svfg);
+          Result.FilteredInstructions.insert(LoadStorePtrs.begin(),
+                                             LoadStorePtrs.end());
+
+          auto SVFNode = getVFGNodeFromValue(pag, svfg, Item);
+          //errs() << SVFNode->toString() << "\t" << Item.NumRulesFlagObj << "\t"
+          //     << Item.NumPointers << "\n";
+          dppLog += SVFNode->toString() + " | func=" + getValueContextName(Item) + "\n";
+          dppLog += "--------------------------------------------------------------\n";
+        }
+        errs() << dppLog << "\n";
+
+        /// store the load/store instructions in result
+        Result.FilteredInstructions.insert(Rule11Set.begin(), Rule11Set.end());
+
+        totalDataPointers.insert(Rule11Set.begin(), Rule11Set.end());
+
+        errs() << ruleNum << ":: " << totalDataPointers.size() << "(" << totalDataObjects << ") "
+        << Rule11Set.size() << "(" << Rule11Objects.size() << ") " << "\n";
+    }
+    else if (ruleNum.compare("rule12") == 0) {
+        auto Rule12Result = AM.getResult<DPPRule12G>(M);
+        auto Rule12Set = getDataPointersToObjects(Rule12Result.PrioritizedPtrMap, svfg);
+        auto Rule12Objects = getDataObjects(Rule12Result.PrioritizedPtrMap);
+
+        string dppLog = "";
+
+        for (auto Item: Rule12Objects) {
+          auto LoadStorePtrs = getDataPointersToObject2(Item, svfg);
+          Result.FilteredInstructions.insert(LoadStorePtrs.begin(),
+                                             LoadStorePtrs.end());
+        }
+
+        for (const auto &Sink : Rule12Result.Sinks) {
+          const Instruction *I = Sink.Inst;
+          if (!I)
+            continue;
+          const Function *F = I->getFunction();
+          StringRef FuncName = F ? F->getName() : "<unknown>";
+          dppLog += "[sink=" + Sink.Kind + "] func=" + FuncName.str();
+          dppLog += Sink.FromLoop ? " loop=1" : " loop=0";
+          dppLog += Sink.IsWrite ? " write=1" : " write=0";
+
+          DebugLoc Loc = I->getDebugLoc();
+          if (Loc) {
+            dppLog += " ";
+            dppLog += Loc->getFilename().str();
+            dppLog += ":" + std::to_string(Loc.getLine());
+            if (Loc.getCol())
+              dppLog += ":" + std::to_string(Loc.getCol());
+          }
+          dppLog += "\n";
+
+          std::string InstStr;
+          raw_string_ostream RSO(InstStr);
+          RSO << *I;
+          RSO.flush();
+          dppLog += "  " + InstStr + "\n";
+          dppLog += "--------------------------------------------------------------\n";
+
+        }
+
+        if (!dppLog.empty())
+          errs() << dppLog << "\n";
+
+        Result.FilteredInstructions.insert(Rule12Set.begin(), Rule12Set.end());
+        totalDataPointers.insert(Rule12Set.begin(), Rule12Set.end());
+
+        errs() << ruleNum << ":: " << totalDataPointers.size() << "(" << totalDataObjects << ") "
+        << Rule12Set.size() << "(" << Rule12Objects.size() << ") " << "\n";
+    }
+    else if (ruleNum.compare("rule14") == 0) {
+        auto Rule14Result = AM.getResult<DPPRule14G>(M);
+        auto Rule14Set = getDataPointersToObjects(Rule14Result.PrioritizedPtrMap, svfg);
+        auto Rule14Objects = getDataObjects(Rule14Result.PrioritizedPtrMap);
+
+        string dppLog = "";
+        for (const auto &AI : Rule14Result.Accesses) {
+          const Instruction *I = AI.Inst;
+          if (!I)
+            continue;
+          const Function *F = I->getFunction();
+          StringRef FuncName = F ? F->getName() : "<unknown>";
+          dppLog += "[access=" + AI.Kind + "] func=" + FuncName.str();
+
+          DebugLoc Loc = I->getDebugLoc();
+          if (Loc) {
+            dppLog += " ";
+            dppLog += Loc->getFilename().str();
+            dppLog += ":" + std::to_string(Loc.getLine());
+            if (Loc.getCol())
+              dppLog += ":" + std::to_string(Loc.getCol());
+          }
+          dppLog += "\n";
+
+          std::string InstStr;
+          raw_string_ostream RSO(InstStr);
+          RSO << *I;
+          RSO.flush();
+          dppLog += "  " + InstStr + "\n";
+          dppLog += "--------------------------------------------------------------\n";
+        }
+
+        if (!dppLog.empty())
+          errs() << dppLog << "\n";
+
+        Result.FilteredInstructions.insert(Rule14Set.begin(), Rule14Set.end());
+        totalDataPointers.insert(Rule14Set.begin(), Rule14Set.end());
+
+        errs() << ruleNum << ":: " << totalDataPointers.size() << "(" << totalDataObjects << ") "
+        << Rule14Set.size() << "(" << Rule14Objects.size() << ") " << "\n";
+    }
+    else if (ruleNum.compare("rule15") == 0) {
+        auto Rule15Result = AM.getResult<DPPRule15G>(M);
+        auto Rule15Set = getDataPointersToObjects(Rule15Result.PrioritizedPtrMap, svfg);
+        auto Rule15Objects = getDataObjects(Rule15Result.PrioritizedPtrMap);
+
+        bool PrintSafe = isRule15PrintSafeEnabled();
+        string dppLog = "";
+        for (const auto &Info : Rule15Result.DeallocCalls) {
+          const Instruction *I = Info.Call;
+          if (!I)
+            continue;
+          if (!Info.HasUseBeforeKill)
+            continue;
+          if (!PrintSafe && Info.IsSafe)
+            continue;
+          const Function *F = I->getFunction();
+          StringRef FuncName = F ? F->getName() : "<unknown>";
+          dppLog += "[dealloc] func=" + FuncName.str();
+          dppLog += " callee=" + Info.CalleeName.str();
+          dppLog += " safe=" + std::to_string(Info.IsSafe ? 1 : 0);
+          dppLog += " kill=" + std::to_string(Info.HasStoreKill ? 1 : 0);
+          dppLog += " use=" + std::to_string(Info.HasUseBeforeKill ? 1 : 0);
+          dppLog += " escape=" + std::to_string(Info.HasEscapeRisk ? 1 : 0);
+          dppLog += " limit=" + std::to_string(Info.LimitExceeded ? 1 : 0);
+
+          DebugLoc Loc = I->getDebugLoc();
+          if (Loc) {
+            dppLog += " ";
+            dppLog += Loc->getFilename().str();
+            dppLog += ":" + std::to_string(Loc.getLine());
+            if (Loc.getCol())
+              dppLog += ":" + std::to_string(Loc.getCol());
+          }
+          dppLog += "\n";
+
+          std::string InstStr;
+          raw_string_ostream RSO(InstStr);
+          RSO << *I;
+          RSO.flush();
+          dppLog += "  " + InstStr + "\n";
+          dppLog += "--------------------------------------------------------------\n";
+
+          if (!Info.UseTraces.empty()) {
+            dppLog += "  use.paths=" + std::to_string(Info.UseTraces.size()) + "\n";
+            // 按要求输出 in/out 关键节点 ID，便于后续按图重建值流切片。
+            auto appendNodeIds = [&](llvm::StringRef Name,
+                                     const llvm::SmallVector<unsigned, 8> &Ids) {
+              dppLog += Name.str();
+              dppLog += "=";
+              if (Ids.empty()) {
+                dppLog += "[]";
+                return;
+              }
+              dppLog += "[";
+              for (size_t I = 0; I < Ids.size(); ++I) {
+                if (I)
+                  dppLog += ",";
+                dppLog += std::to_string(Ids[I]);
+              }
+              dppLog += "]";
+            };
+            for (size_t UI = 0; UI < Info.UseTraces.size(); ++UI) {
+              const auto &UT = Info.UseTraces[UI];
+              dppLog += "  use.path[" + std::to_string(UI) + "]=";
+              bool FirstF = true;
+              for (const Function *PF : UT.FuncPath) {
+                if (!PF)
+                  continue;
+                if (!FirstF)
+                  dppLog += "->";
+                dppLog += PF->getName().str();
+                FirstF = false;
+              }
+              if (FirstF)
+                dppLog += "<unknown>";
+              dppLog += "\n";
+
+              dppLog += "  use.inst[" + std::to_string(UI) + "]=";
+              if (UT.UseInst) {
+                std::string UseInstStr;
+                raw_string_ostream UOS(UseInstStr);
+                UOS << *UT.UseInst;
+                UOS.flush();
+                dppLog += UseInstStr;
+              } else {
+                dppLog += "<null>";
+              }
+              dppLog += "\n";
+
+              dppLog += "  use.inout[" + std::to_string(UI) + "] ";
+              appendNodeIds("formalin", UT.FormalInNodeIds);
+              dppLog += " ";
+              appendNodeIds("actualin", UT.ActualInNodeIds);
+              dppLog += " ";
+              appendNodeIds("formalout", UT.FormalOutNodeIds);
+              dppLog += " ";
+              appendNodeIds("actualout", UT.ActualOutNodeIds);
+              dppLog += " ";
+              appendNodeIds("mssaphi", UT.MSSAPhiNodeIds);
+              dppLog += " ";
+              appendNodeIds("origin_store", UT.OriginStoreNodeIds);
+              dppLog += "\n";
+            }
+          }
+
+          if (!Info.IsSafe && !Info.RiskChains.empty()) {
+            unsigned ChainIdx = 0;
+            for (const auto &ChainInfo : Info.RiskChains) {
+              dppLog += "  risk.chain[" + std::to_string(ChainIdx) + "]: ";
+              bool First = true;
+              for (auto It = ChainInfo.Calls.rbegin();
+                   It != ChainInfo.Calls.rend(); ++It) {
+                const CallBase *CB = *It;
+                if (!CB)
+                  continue;
+                StringRef Caller =
+                    CB->getFunction() ? CB->getFunction()->getName() : "<unknown>";
+                StringRef Callee = "<indirect>";
+                if (const Function *CF = CB->getCalledFunction())
+                  Callee = CF->getName();
+                if (!First)
+                  dppLog += " -> ";
+                dppLog += Caller.str() + "/" + Callee.str();
+                First = false;
+              }
+              if (!First)
+                dppLog += " -> ";
+              dppLog += "free(" + Info.CalleeName.str() + ")\n";
+
+              dppLog += "  risk.callsites[" + std::to_string(ChainIdx) + "]: ";
+              bool FirstSite = true;
+              for (auto It = ChainInfo.Calls.rbegin();
+                   It != ChainInfo.Calls.rend(); ++It) {
+                const CallBase *CB = *It;
+                if (!CB)
+                  continue;
+                if (!FirstSite)
+                  dppLog += "; ";
+                StringRef Caller =
+                    CB->getFunction() ? CB->getFunction()->getName() : "<unknown>";
+                dppLog += Caller.str();
+                DebugLoc CDL = CB->getDebugLoc();
+                if (CDL) {
+                  dppLog += " ";
+                  dppLog += CDL->getFilename().str();
+                  dppLog += ":" + std::to_string(CDL.getLine());
+                  if (CDL.getCol())
+                    dppLog += ":" + std::to_string(CDL.getCol());
+                }
+                FirstSite = false;
+              }
+              dppLog += "\n";
+
+              if (!ChainInfo.Calls.empty()) {
+                const CallBase *Outer = ChainInfo.Calls.back();
+                DebugLoc ODL = Outer ? Outer->getDebugLoc() : DebugLoc();
+                dppLog += "  risk.outer[" + std::to_string(ChainIdx) + "]: ";
+                if (Outer && Outer->getFunction())
+                  dppLog += Outer->getFunction()->getName().str();
+                else
+                  dppLog += "<unknown>";
+                if (ODL) {
+                  dppLog += " ";
+                  dppLog += ODL->getFilename().str();
+                  dppLog += ":" + std::to_string(ODL.getLine());
+                  if (ODL.getCol())
+                    dppLog += ":" + std::to_string(ODL.getCol());
+                }
+                dppLog += "\n";
+              }
+              ++ChainIdx;
+            }
+          }
+        }
+
+        if (!dppLog.empty())
+          errs() << dppLog << "\n";
+
+        Result.FilteredInstructions.insert(Rule15Set.begin(), Rule15Set.end());
+        totalDataPointers.insert(Rule15Set.begin(), Rule15Set.end());
+
+        errs() << ruleNum << ":: " << totalDataPointers.size() << "(" << totalDataObjects << ") "
+        << Rule15Set.size() << "(" << Rule15Objects.size() << ") " << "\n";
+    }
     else {
         //errs() << "Before rule results..\n";
         auto Rule1Result = AM.getResult<DPPRule1G>(M);
@@ -461,6 +892,7 @@ DPPAnalysis::Result DPPAnalysis::run(Module &M, AnalysisManager<Module> &AM) {
         auto Rule7Result = AM.getResult<DPPRule7G>(M);
         auto Rule8Result = AM.getResult<DPPRule8G>(M);
         auto Rule9Result = AM.getResult<DPPRule9G>(M);
+        //auto Rule10Result = AM.getResult<DPPRule10G>(M);
 
         //errs() << "After rule results..\n";
 
@@ -483,6 +915,9 @@ DPPAnalysis::Result DPPAnalysis::run(Module &M, AnalysisManager<Module> &AM) {
         /// filter rule 9
         //auto FilteredRule9Result = filterObjects(Rule9Result.PrioritizedPtrMap, Rule1Result.PrioritizedPtrMap);
 
+        /// filter rule 10
+        //auto FilteredRule10Result = filterObjects(Rule10Result.PrioritizedPtrMap, Rule1Result.PrioritizedPtrMap);
+
         auto Rule1Objects = getDataObjects(Rule1Result.PrioritizedPtrMap);
         auto Rule2Objects = getDataObjects(Rule2Result.PrioritizedPtrMap);
         auto Rule3Objects = getDataObjects(Rule3Result.PrioritizedPtrMap);
@@ -492,6 +927,7 @@ DPPAnalysis::Result DPPAnalysis::run(Module &M, AnalysisManager<Module> &AM) {
         auto Rule7Objects = getDataObjects(Rule7Result.PrioritizedPtrMap);
         auto Rule8Objects = getDataObjects(Rule8Result.PrioritizedPtrMap);
         auto Rule9Objects = getDataObjects(Rule9Result.PrioritizedPtrMap);
+        //auto Rule10Objects = getDataObjects(Rule10Result.PrioritizedPtrMap);
 
         auto Rule1Set = getDataPointersToObjects(Rule1Result.PrioritizedPtrMap, svfg);
         auto Rule2Set = getDataPointersToObjects(Rule2Result.PrioritizedPtrMap, svfg);
@@ -502,6 +938,8 @@ DPPAnalysis::Result DPPAnalysis::run(Module &M, AnalysisManager<Module> &AM) {
         auto Rule7Set = getDataPointersToObjects(Rule7Result.PrioritizedPtrMap, svfg);
         auto Rule8Set = getDataPointersToObjects(Rule8Result.PrioritizedPtrMap, svfg);
         auto Rule9Set = getDataPointersToObjects(Rule9Result.PrioritizedPtrMap, svfg);
+        //auto Rule10Set = getDataPointersToObjects(Rule10Result.PrioritizedPtrMap, svfg);
+        
 
 
 
@@ -516,6 +954,9 @@ DPPAnalysis::Result DPPAnalysis::run(Module &M, AnalysisManager<Module> &AM) {
         CombinedSet.insert(Rule7Set.begin(), Rule7Set.end());
         CombinedSet.insert(Rule8Set.begin(), Rule8Set.end());
         CombinedSet.insert(Rule9Set.begin(), Rule9Set.end());
+        //CombinedSet.insert(Rule10Set.begin(), Rule10Set.end());
+        //CombinedSet.insert(Rule10Set.begin(), Rule10Set.end()); // 启用
+
 
         /// store the load/store instructions in result
         //Result.FilteredInstructions.insert(CombinedSet.begin(), CombinedSet.end());
@@ -531,6 +972,9 @@ DPPAnalysis::Result DPPAnalysis::run(Module &M, AnalysisManager<Module> &AM) {
         CombinedObjects.insert(Rule7Objects.begin(), Rule7Objects.end());
         CombinedObjects.insert(Rule8Objects.begin(), Rule8Objects.end());
         CombinedObjects.insert(Rule9Objects.begin(), Rule9Objects.end());
+        //CombinedObjects.insert(Rule10Objects.begin(), Rule10Objects.end());
+        //CombinedObjects.insert(Rule10Objects.begin(), Rule10Objects.end()); // 启用
+
 
         /// Rank data object based number of times various rules flag them
         DPPMap DObjRanks;
@@ -607,14 +1051,25 @@ DPPAnalysis::Result DPPAnalysis::run(Module &M, AnalysisManager<Module> &AM) {
                     DObjRanks.try_emplace(DObj, 1);
                 }
             }
+
+            /*if (Rule10Objects.contains(DObj)) {
+                if (DObjRanks.find(DObj) != DObjRanks.end()) {
+                    auto rank = DObjRanks.lookup(DObj);
+                    DObjRanks.erase(DObj);
+                    DObjRanks.try_emplace(DObj, rank+1);
+                } else {
+                    DObjRanks.try_emplace(DObj, 1);
+                }
+            }*/
         }
+        
 
         //std::vector<std::pair<const Value *, int>> DObjItems;
         std::vector<ObjectInfo> DObjItems;
         for (auto Item: DObjRanks) {
             auto Pointers = GetCompleteUsers(Item.getFirst(), svfg);
             auto LoadStorePtrs = getDataPointersToObject2(Item.getFirst(), svfg);
-            ObjectInfo Obj = {Item.getFirst(), Item.getSecond(), LoadStorePtrs.size()};
+            ObjectInfo Obj = {Item.getFirst(), Item.getSecond(), static_cast<int>(LoadStorePtrs.size())};
             //DObjItems.push_back(std::make_pair(Item.getFirst(),
                                         //       Item.getSecond() * (0.5*Pointers.size() + 0.5*LoadStorePtrs.size())));
             DObjItems.push_back(Obj);
@@ -654,8 +1109,9 @@ DPPAnalysis::Result DPPAnalysis::run(Module &M, AnalysisManager<Module> &AM) {
           //errs() << SVFNode->toString() << "\t" << Item.NumRulesFlagObj << "\t"
             //     << Item.NumPointers << "\n";
           dppLog += SVFNode->toString() + "\t" +
-                    to_string(Item.NumRulesFlagObj) + "\t" +
-                    to_string(Item.NumPointers) + "\n";
+                    to_string(Item.NumRulesFlagObj) + "\t" + //规则数量
+                    to_string(Item.NumPointers) + "\t" +
+                    "func=" + getValueContextName(Item.Obj) + "\n"; //指向数据的指针数量
           dppLog += "--------------------------------------------------------------\n";
         }
 
@@ -708,17 +1164,18 @@ DPPAnalysis::Result DPPAnalysis::run(Module &M, AnalysisManager<Module> &AM) {
         //<< CombinedSet.size() << "(" << CombinedObjects.size() << ") " << "\n";
 
         dppLog += "\nTOP-K = " + to_string(topk) + ", Actual = " + to_string(/*actual_objects*/0) + "\n"
-                + to_string(totalDataPointers.size()) + "(" + to_string(totalDataObjects) + ") "
-                + to_string(Rule1Set.size()) + "(" + to_string(Rule1Objects.size()) + ") "
-                + to_string(Rule2Set.size()) + "(" + to_string(Rule2Objects.size()) + ") "
-                + to_string(Rule3Set.size()) + "(" + to_string(Rule3Objects.size()) + ") "
+                +"ptr总数和对象总数"+ to_string(totalDataPointers.size()) + "(" + to_string(totalDataObjects) + ") \n"
+                +"污点ptr数和对象数"+ to_string(Rule1Set.size()) + "(" + to_string(Rule1Objects.size()) + ") \n"
+                +"规则1：位于分支的ptr总数和对象总数"+ to_string(Rule2Set.size()) + "(" + to_string(Rule2Objects.size()) + ") \n"
+                +"规则2：位于循环的ptr总数和对象总数"+ to_string(Rule3Set.size()) + "(" + to_string(Rule3Objects.size()) + ") \n"
                 //        << Rule4Set.size() << "(" << Rule4Objects.size() << ") "
-                + " - "
-                + to_string(Rule5Set.size()) + "(" + to_string(Rule5Objects.size()) + ") "
-                + to_string(Rule6Set.size()) + "(" + to_string(Rule6Objects.size()) + ") "
-                + to_string(Rule7Set.size()) + "(" + to_string(Rule7Objects.size()) + ") "
-                + to_string(Rule8Set.size()) + "(" + to_string(Rule8Objects.size()) + ") "
-                + to_string(Rule9Set.size()) + "(" + to_string(Rule9Objects.size()) + ") "
+                + " - \n"
+                +"规则3：靠近缓冲区的对象的ptr总数和对象总数"+ to_string(Rule5Set.size()) + "(" + to_string(Rule5Objects.size()) + ") \n"
+                +"规则4：被内存库函数使用的对象的ptr总数和对象总数"+ to_string(Rule6Set.size()) + "(" + to_string(Rule6Objects.size()) + ") \n"
+                +"规则5：被类型转换指令使用的对象的ptr总数和对象总数"+ to_string(Rule7Set.size()) + "(" + to_string(Rule7Objects.size()) + ") \n"
+                +"规则6：ssa和osov检查的oob的ptr总数和对象总数"+ to_string(Rule8Set.size()) + "(" + to_string(Rule8Objects.size()) + ") \n"
+                +"规则7：无限制的内存分配对象的ptr总数和对象总数"+ to_string(Rule9Set.size()) + "(" + to_string(Rule9Objects.size()) + ") \n"
+                //+"规则8：uaf/df的ptr总数和对象总数"+ to_string(Rule10Set.size()) + "(" + to_string(Rule10Objects.size()) + ") "
                 + to_string(CombinedSet.size()) + "(" + to_string(CombinedObjects.size()) + ") " + "\n";
 
 
