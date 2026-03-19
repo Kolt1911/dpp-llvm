@@ -6,11 +6,17 @@
 #define DPP_LLVM_SVFINITPASS_H
 
 #include "llvm/DPP/DPPRule.h"
+#include "llvm/ADT/DenseMap.h"
+
 
 namespace SVF {
     class PAG;
     class PTACallGraph;
     class SVFG;
+    class DDAClient;
+    class ContextDDA;
+    class StmtVFGNode;
+    typedef StmtVFGNode StmtSVFGNode;
 } // namespace SVF
 
 namespace llvm {
@@ -20,6 +26,9 @@ namespace llvm {
             SVF::PAG *pag = nullptr;
             SVF::PTACallGraph *CallGraph = nullptr;
             SVF::SVFG *svfg = nullptr;
+            SVF::DDAClient *dda = nullptr;
+            SVF::ContextDDA *ddaContext = nullptr;
+            llvm::DenseMap<const llvm::Instruction*, const SVF::StmtSVFGNode*> InstToSVFG;
         };
 
         class SVFInitPassResult;

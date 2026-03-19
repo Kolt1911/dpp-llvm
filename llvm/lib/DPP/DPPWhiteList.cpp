@@ -24,7 +24,7 @@ DPPWhiteList::Result DPPWhiteList::run(Module &M, AnalysisManager<Module> &AM) {
 }
 
 bool DPPWhiteListResult::isSafe(const Value* V) const {
-  if (const auto* AI = dyn_cast<AllocaInst>(V)) {
+  if (const auto* AI = dyn_cast<AllocaInst>(V)) {//只对alloc栈分配指令有效
     // Check if SSG can prove safety of AllocaInst
     if (SSGI->isSafe(*AI)) {
         return true;

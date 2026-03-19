@@ -7,7 +7,7 @@
 #include "llvm/DPP/SVFInitPass.h"
 #include "llvm/DPP/DPPRule1.h"
 #include "llvm/DPP/DPPRule8.h"
-#include "llvm/DPP/DPPWhiteList.h"
+#include "llvm/DPP/DPPWhiteList.h" //stacksafety
 
 #include "Graphs/SVFG.h"
 #include "SVF-FE/LLVMUtil.h"
@@ -194,7 +194,7 @@ void DPPRule8L::getInterestingMemoryOperands(Instruction *I, SmallVectorImpl<Int
 bool DPPRule8L::isSafeAccess(ObjectSizeOffsetVisitor &ObjSizeVis,
                                     Value *Addr, uint64_t TypeSize) const {
     SizeOffsetType SizeOffset = ObjSizeVis.compute(Addr);
-    if (!ObjSizeVis.bothKnown(SizeOffset)) return false;
+    if (!ObjSizeVis.bothKnown(SizeOffset)) return false;//如果不同时知道size和offset，就返回不安全
     uint64_t Size = SizeOffset.first.getZExtValue();
     int64_t Offset = SizeOffset.second.getSExtValue();
     // Three checks are required to ensure safety:
@@ -228,7 +228,7 @@ DPPRule8L::Result DPPRule8L::run(Function &F, AnalysisManager<Function> &AM) {
             getInterestingMemoryOperands(&Inst, InterestingOperands);
 
             if (!InterestingOperands.empty()) {
-                for (auto &Operand : InterestingOperands) {
+                for (auto &Operand : InterestingOperands) {//把感兴趣的指令的操作数全部保存起来
                     /*if (ClOpt && ClOptSameTemp)
                     {
                         Value *Ptr = Operand.getPtr();
@@ -278,7 +278,7 @@ DPPRule8L::Result DPPRule8L::run(Function &F, AnalysisManager<Function> &AM) {
 
     int NumInstrumented = 0;
     for (auto &Operand : OperandsToInstrument) {
-        Value *Addr = Operand.getPtr();
+        Value *Addr = Operand.getPtr();//获取感兴趣指令的操作数，包括分析类，Addr是基址，TypeSize是这次操纵的长度，将其送入isSafeAccess进行检查
         if (!isSafeAccess(ObjSizeVis, Addr, Operand.TypeSize)) {
             Result.PrioritizedPtrMap.try_emplace(Addr, 1);
             //errs() << *Operand.getInsn() << " " << *Operand.getPtr() << "\n";
@@ -333,8 +333,8 @@ DPPRule8G::Result DPPRule8G::run(Module &M, AnalysisManager<Module> &AM) {
 
     auto t1 = high_resolution_clock::now();
 
-    auto WhiteListResult = AM.getResult<DPPWhiteList>(M);
-
+    auto WhiteListResult = AM.getResult<DPPWhiteList>(M);//这个应该是实例化这个分析的对象，不是直接的白名单列表
+///这里只是创建一个分析的对象吗？
     // Collect the local results into our Result object
     auto &FAM = AM.getResult<FunctionAnalysisManagerModuleProxy>(M).getManager();
 
@@ -348,8 +348,8 @@ DPPRule8G::Result DPPRule8G::run(Module &M, AnalysisManager<Module> &AM) {
             continue; // Skip declarations (i.e., functions without a definition)
         }
 
-        auto &R = FAM.getResult<DPPRule8L>(F);
-
+        auto &R = FAM.getResult<DPPRule8L>(F);//看起来是safestack先运行，objectsizeoffset再运行？
+///可能是是用ss和oso各选一批，找同时在两个结果中的为风险对象？应该都是lazy分析
         for (auto Item: R.PrioritizedPtrMap) {
             auto *const Val = Item.getFirst();
 

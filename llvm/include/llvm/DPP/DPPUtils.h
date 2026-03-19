@@ -10,6 +10,12 @@
 #include "llvm/IR/Type.h"
 #include "llvm/IR/Value.h"
 #include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/StringSet.h"
+#include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/StringMap.h"
+#include "llvm/ADT/SmallVector.h"
+
 
 
 
@@ -21,6 +27,8 @@ namespace SVF {
 } // namespace SVF
 
 namespace llvm {
+class CallBase;
+
 namespace DPP {
 
 enum DpiType {
@@ -56,9 +64,44 @@ DenseSet<std::string *> getInputLibFunctions();
 DenseSet<std::string *> getVulnLibFunctions();
 void writeDPPLogsToFile(std::string data);
 
+struct WrapperFunctionInfo {
+  std::string File, Kind, Name;
+  unsigned ArgK = 0;
+  unsigned StartLine = 0, EndLine = 0;
+  SmallVector<std::string, 4> CalleeNames;
+  SmallVector<unsigned, 4> CallLines;
+};
+
+enum class WrapperCallKind {
+  Unknown = 0,
+  Alloc,
+  Dealloc
+};
+
+
+void initializeAllocWrapperRegistry();
+bool isKnownAllocFunction(StringRef Name);
+bool isKnownDeallocFunction(StringRef Name);
+// 中文注释：返回已知释放函数的“释放指针参数”下标，默认返回 0（首参数）。
+unsigned getDeallocArgIndex(StringRef Name);
+bool isExtraDeallocFunction(StringRef Name);
+bool isKnownAllocFunction(const Function *F);
+bool matchesBuiltinNewPrefix(StringRef Name);
+const StringSet<> &getAllKnownAllocNames();
+const StringMap<WrapperFunctionInfo> &getAllocWrapperInfos();
+bool isDeallocFunc(StringRef Name);
+const llvm::StringSet<> &getKnownAllocNames();
+bool isWrapperFunctionName(StringRef Name);
+bool isWrapperAllocLikeName(StringRef Name);
+bool isWrapperDeallocLikeName(StringRef Name);
+WrapperCallKind classifyWrapperCall(const CallBase *CB);
+bool isWrapperAllocCall(const CallBase *CB);
+bool isWrapperDeallocCall(const CallBase *CB);
 
 //++++++++++++++++ LLVM related ++++++++++++++++++++++
 bool isConstantGetElemInst(const Value *V);
+
+
 
 } // namespace DPP
 } // namespace llvm
