@@ -279,6 +279,30 @@ DPPAnalysis::Result DPPAnalysis::run(Module &M, AnalysisManager<Module> &AM) {
         errs() << ruleNum << ":: " << totalDataPointers.size() << "(" << totalDataObjects << ") "
         << Rule1Set.size() << "(" << Rule1Result.PrioritizedPtrMap.size() << ") " << "\n";
     }
+    // 规则16：规则1的第一份副本，后续用于“规则1-9筛选对象的值流到达函数”统计。
+    else if (ruleNum.compare("rule16") == 0) {
+        auto Rule16Result = AM.getResult<DPPRule16G>(M);
+        auto Rule16Set = getDataPointersToObjects(Rule16Result.PrioritizedPtrMap, svfg);
+
+        Result.FilteredInstructions.insert(Rule16Set.begin(), Rule16Set.end());
+        totalDataPointers.insert(Rule16Set.begin(), Rule16Set.end());
+
+        errs() << ruleNum << ":: " << totalDataPointers.size() << "(" << totalDataObjects << ") "
+               << Rule16Set.size() << "(" << Rule16Result.PrioritizedPtrMap.size() << ") "
+               << "\n";
+    }
+    // 规则17：规则1的第二份副本，后续用于“长度/偏移等整数污点变量”扩展。
+    else if (ruleNum.compare("rule17") == 0) {
+        auto Rule17Result = AM.getResult<DPPRule17G>(M);
+        auto Rule17Set = getDataPointersToObjects(Rule17Result.PrioritizedPtrMap, svfg);
+
+        Result.FilteredInstructions.insert(Rule17Set.begin(), Rule17Set.end());
+        totalDataPointers.insert(Rule17Set.begin(), Rule17Set.end());
+
+        errs() << ruleNum << ":: " << totalDataPointers.size() << "(" << totalDataObjects << ") "
+               << Rule17Set.size() << "(" << Rule17Result.PrioritizedPtrMap.size() << ") "
+               << "\n";
+    }
     else if (ruleNum.compare("rule2") == 0) {
         //auto Rule1Result = AM.getResult<DPPRule1G>(M);
         //auto Rule1Set = getDataPointersToObjects(Rule1Result.PrioritizedPtrMap, svfg);
@@ -703,6 +727,93 @@ DPPAnalysis::Result DPPAnalysis::run(Module &M, AnalysisManager<Module> &AM) {
         auto Rule15Objects = getDataObjects(Rule15Result.PrioritizedPtrMap);
 
         bool PrintSafe = isRule15PrintSafeEnabled();
+        auto getBBOrdinalInFunction = [](const BasicBlock *BB) -> unsigned {
+          if (!BB)
+            return 0;
+          const Function *F = BB->getParent();
+          if (!F)
+            return 0;
+          unsigned Ord = 0;
+          for (const BasicBlock &Cur : *F) {
+            if (&Cur == BB)
+              return Ord;
+            ++Ord;
+          }
+          return Ord;
+        };
+        auto getInstOrdinalInBlock = [](const Instruction *I) -> unsigned {
+          if (!I || !I->getParent())
+            return 0;
+          unsigned Ord = 0;
+          for (const Instruction &Cur : *I->getParent()) {
+            if (&Cur == I)
+              return Ord;
+            ++Ord;
+          }
+          return Ord;
+        };
+        auto appendDebugLoc = [](std::string &S, const Instruction *I) {
+          if (!I) {
+            S += "<none>";
+            return;
+          }
+          DebugLoc Loc = I->getDebugLoc();
+          if (!Loc) {
+            S += "<none>";
+            return;
+          }
+          S += Loc->getFilename().str();
+          S += ":" + std::to_string(Loc.getLine());
+          if (Loc.getCol())
+            S += ":" + std::to_string(Loc.getCol());
+        };
+        auto appendInstDetail = [&](std::string &S, StringRef Prefix,
+                                    const Instruction *I) {
+          S += "  ";
+          S += Prefix.str();
+          S += ".func=";
+          const Function *F = I ? I->getFunction() : nullptr;
+          S += F ? F->getName().str() : "<unknown>";
+          S += " ";
+          S += Prefix.str();
+          S += ".bb_label=";
+          const BasicBlock *BB = I ? I->getParent() : nullptr;
+          if (BB) {
+            std::string BBLabel;
+            raw_string_ostream BOS(BBLabel);
+            BB->printAsOperand(BOS, /*PrintType=*/false); // e.g. %50 / %entry
+            BOS.flush();
+            if (!BBLabel.empty() && BBLabel.front() == '%')
+              BBLabel.erase(BBLabel.begin()); // align with IR block definition label
+            S += BBLabel;
+          } else {
+            S += "<none>";
+          }
+          S += " ";
+          S += Prefix.str();
+          S += ".bb_idx=" + std::to_string(getBBOrdinalInFunction(BB));
+          S += " ";
+          S += Prefix.str();
+          S += ".inst_idx=" + std::to_string(getInstOrdinalInBlock(I));
+          S += " ";
+          S += Prefix.str();
+          S += ".dbg=";
+          appendDebugLoc(S, I);
+          S += "\n";
+          S += "  ";
+          S += Prefix.str();
+          S += ".inst=";
+          if (I) {
+            std::string InstStr;
+            raw_string_ostream IOS(InstStr);
+            IOS << *I;
+            IOS.flush();
+            S += InstStr;
+          } else {
+            S += "<null>";
+          }
+          S += "\n";
+        };
         string dppLog = "";
         for (const auto &Info : Rule15Result.DeallocCalls) {
           const Instruction *I = Info.Call;
@@ -737,6 +848,31 @@ DPPAnalysis::Result DPPAnalysis::run(Module &M, AnalysisManager<Module> &AM) {
           RSO << *I;
           RSO.flush();
           dppLog += "  " + InstStr + "\n";
+          appendInstDetail(dppLog, "anchor", I);
+
+          if (!Info.DefOriginValues.empty()) {
+            dppLog += "  deforigin.count=" +
+                      std::to_string(Info.DefOriginValues.size()) + "\n";
+            for (size_t DI = 0; DI < Info.DefOriginValues.size(); ++DI) {
+              const Value *DV = Info.DefOriginValues[DI];
+              dppLog += "  deforigin[" + std::to_string(DI) + "].value=";
+              if (DV) {
+                std::string VS;
+                raw_string_ostream VOS(VS);
+                VOS << *DV;
+                VOS.flush();
+                dppLog += VS;
+              } else {
+                dppLog += "<null>";
+              }
+              dppLog += "\n";
+              const auto *DIInst = dyn_cast_or_null<Instruction>(DV);
+              if (DIInst)
+                appendInstDetail(dppLog,
+                                 ("deforigin[" + std::to_string(DI) + "]").c_str(),
+                                 DIInst);
+            }
+          }
           dppLog += "--------------------------------------------------------------\n";
 
           if (!Info.UseTraces.empty()) {
@@ -785,6 +921,29 @@ DPPAnalysis::Result DPPAnalysis::run(Module &M, AnalysisManager<Module> &AM) {
                 dppLog += "<null>";
               }
               dppLog += "\n";
+              appendInstDetail(dppLog, ("use[" + std::to_string(UI) + "]").c_str(),
+                               UT.UseInst);
+
+              appendInstDetail(
+                  dppLog, ("use.anchor[" + std::to_string(UI) + "]").c_str(),
+                  UT.ContextAnchorInst);
+              dppLog += "  use.deforigin[" + std::to_string(UI) + "].mssaphi=" +
+                        std::to_string(UT.ContextDefOriginMSSAPhiId) + "\n";
+              appendInstDetail(
+                  dppLog, ("use.deforigin[" + std::to_string(UI) + "]").c_str(),
+                  UT.ContextDefOriginInst);
+
+              dppLog += "  use.callsites[" + std::to_string(UI) + "]=" +
+                        std::to_string(UT.Calls.size()) + "\n";
+              for (size_t CI = 0; CI < UT.Calls.size(); ++CI) {
+                const CallBase *CB = UT.Calls[CI];
+                const Instruction *CSI = dyn_cast_or_null<Instruction>(CB);
+                appendInstDetail(dppLog,
+                                 ("use.callsite[" + std::to_string(UI) + "." +
+                                  std::to_string(CI) + "]")
+                                     .c_str(),
+                                 CSI);
+              }
 
               dppLog += "  use.inout[" + std::to_string(UI) + "] ";
               appendNodeIds("formalin", UT.FormalInNodeIds);

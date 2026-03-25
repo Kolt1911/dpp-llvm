@@ -28,6 +28,8 @@
 #include "llvm/DPP/DPPRule13.h"
 #include "llvm/DPP/DPPRule14.h"
 #include "llvm/DPP/DPPRule15.h"
+#include "llvm/DPP/DPPRule16.h"
+#include "llvm/DPP/DPPRule17.h"
 #include "llvm/DPP/DPPInstr.h"
 #include "llvm/DPP/DPPWhiteList.h"
 #include "llvm/DPP/AsanFuncAttr.h"

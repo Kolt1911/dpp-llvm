@@ -75,6 +75,21 @@ static cl::opt<int> Rule15CFGWindowDepth(
     cl::desc("CFG forward window depth for per-free event collection (-1 means unlimited)"),
     cl::init(-1));
 
+static cl::opt<bool> Rule15StepsDebug(
+    "dpp-rule15-steps-debug",
+    cl::desc("Print forward-steps building logs in DPPRule15"),
+    cl::init(false));
+
+static cl::opt<std::string> Rule15StepsDebugFunc(
+    "dpp-rule15-steps-debug-func",
+    cl::desc("Comma-separated function names for --dpp-rule15-steps-debug (empty means all)"),
+    cl::init(""));
+
+static cl::opt<bool> Rule15EnableAliasXProc(
+    "dpp-rule15-enable-aliasxproc",
+    cl::desc("Enable independent alias-xproc analysis in DPPRule15"),
+    cl::init(true));
+
 // === Minimal SVFG-backed backward collection types ===
 
 enum class PtrStageStepKind : uint8_t {
@@ -421,6 +436,63 @@ static bool isInstructionForwardReachableInFunction(const Instruction *From,
   return isPotentiallyReachable(BFrom, BTo);
 }
 
+// 从 Anchor 到 Target，是否存在一条“在遇到任何 kill 之前即可到达 Target”的路径。
+// 若存在该路径，则说明 Target 不能被 kill 全路径覆盖。
+static bool isReachableFromAnchorBeforeAnyKill(
+    const Instruction *Anchor, const Instruction *Target,
+    const DenseSet<const Instruction *> &KillSet) {
+  if (!Anchor || !Target)
+    return false;
+  const Function *F = Anchor->getFunction();
+  if (!F || Target->getFunction() != F)
+    return false;
+  const BasicBlock *StartBB = Anchor->getParent();
+  if (!StartBB)
+    return false;
+
+  struct State {
+    const BasicBlock *BB = nullptr;
+    bool StartAfterAnchor = false;
+  };
+  llvm::SmallVector<State, 64> Q;
+  DenseSet<size_t> Visited;
+  Q.push_back({StartBB, true});
+  Visited.insert(hash_combine(StartBB, true));
+
+  size_t Head = 0;
+  while (Head < Q.size()) {
+    const State S = Q[Head++];
+    if (!S.BB)
+      continue;
+    bool Started = !S.StartAfterAnchor;
+    bool BlockedByKill = false;
+    for (const Instruction &I : *S.BB) {
+      if (!Started) {
+        if (&I == Anchor)
+          Started = true;
+        continue;
+      }
+      if (&I == Target)
+        return true;
+      if (KillSet.contains(&I)) {
+        BlockedByKill = true;
+        break;
+      }
+    }
+    if (BlockedByKill)
+      continue;
+    for (const BasicBlock *Succ : successors(S.BB)) {
+      if (!Succ)
+        continue;
+      const size_t K = hash_combine(Succ, false);
+      if (!Visited.insert(K).second)
+        continue;
+      Q.push_back({Succ, false});
+    }
+  }
+  return false;
+}
+
 // 函数内“是否可回到该指令所在位置”的近似判定（用于循环场景复用）。
 static bool isInstructionRevisitReachableInFunction(const Instruction *I) {
   if (!I)
@@ -463,12 +535,44 @@ static bool isPropagationReachableFromAnchor(const Instruction *Anchor,
 // 且非 Target->K（避免循环/回边下的先后不确定）。
 static bool isCoveredByKillInFunction(
     const Instruction *Target, ArrayRef<const Instruction *> KillInsts,
-    DenseMap<const Function *, std::unique_ptr<DominatorTree>> &DTCache) {
+    DenseMap<const Function *, std::unique_ptr<DominatorTree>> &DTCache,
+    const Instruction *Anchor = nullptr) {
   if (!Target)
     return false;
   const Function *F = Target->getFunction();
   if (!F)
     return false;
+
+  // 中文注释：传入 Anchor 时，优先使用“free/realloc 锚点语义”：
+  // 1) Target 必须从 Anchor 可达；
+  // 2) 不允许存在 Anchor->Target 且途中不经过任何 kill 的路径；
+  // 3) 至少存在一个 Anchor->Kill->Target 的时序链。
+  if (Anchor && Anchor->getFunction() == F) {
+    DenseSet<const Instruction *> KillSet;
+    llvm::SmallVector<const Instruction *, 8> KillsInFunc;
+    for (const Instruction *K : KillInsts) {
+      if (!K || K->getFunction() != F)
+        continue;
+      if (KillSet.insert(K).second)
+        KillsInFunc.push_back(K);
+    }
+    if (KillsInFunc.empty())
+      return false;
+    if (!isInstructionForwardReachableInFunction(Anchor, Target))
+      return false;
+    if (isReachableFromAnchorBeforeAnyKill(Anchor, Target, KillSet))
+      return false;
+    for (const Instruction *K : KillsInFunc) {
+      if (!isInstructionForwardReachableInFunction(Anchor, K))
+        continue;
+      if (!isInstructionForwardReachableInFunction(K, Target))
+        continue;
+      if (isInstructionForwardReachableInFunction(Target, K))
+        continue;
+      return true;
+    }
+    return false;
+  }
 
   DominatorTree *DT = nullptr;
   auto It = DTCache.find(F);
@@ -1105,6 +1209,27 @@ static void debugRule15(StringRef Tag, const Instruction *I,
   (void)I;
   (void)Slot;
   (void)Ptr;
+}
+
+// 中文注释：steps 调试日志的双门控。
+// 1) 需显式打开 --dpp-rule15-steps-debug；
+// 2) 可通过 --dpp-rule15-steps-debug-func 指定函数名过滤（逗号分隔）。
+static bool shouldLogRule15StepsForFunc(const Function *F) {
+  if (!Rule15StepsDebug)
+    return false;
+  StringRef Filter = StringRef(Rule15StepsDebugFunc).trim();
+  if (Filter.empty() || Filter == "*")
+    return true;
+  if (!F)
+    return false;
+  SmallVector<StringRef, 8> Names;
+  Filter.split(Names, ',', -1, /*KeepEmpty=*/false);
+  for (StringRef N : Names) {
+    N = N.trim();
+    if (!N.empty() && N == F->getName())
+      return true;
+  }
+  return false;
 }
 
 // 保证 vector 内不重复添加。
@@ -3140,6 +3265,64 @@ static void collectForwardStepsFromDefOrigin(
   if (!DefNode || !Func)
     return;
 
+  const bool StepsDbg = shouldLogRule15StepsForFunc(Func);
+  const auto StepsStart = SteadyClock::now();
+  const size_t OutStepsBefore = OutSteps.size();
+  uint64_t PopCnt = 0;
+  uint64_t MaxWorklist = 1;
+  uint64_t NullNodeSkipCnt = 0;
+  uint64_t FuncBoundarySkipCnt = 0;
+  uint64_t SliceReachSkipCnt = 0;
+  uint64_t SliceBackwardSkipCnt = 0;
+  uint64_t MismatchCnt = 0;
+  uint64_t MismatchLogCnt = 0;
+  uint64_t MismatchStopCnt = 0;
+  uint64_t RecordedUseStopCnt = 0;
+  uint64_t ValStoreStopCnt = 0;
+  uint64_t LeafStopCnt = 0;
+  uint64_t EdgeScanCnt = 0;
+  uint64_t EdgeFilteredCnt = 0;
+  uint64_t EdgeVisitedDupCnt = 0;
+  uint64_t EdgeEnqueueCnt = 0;
+  static constexpr uint64_t kStepsProgressInterval = 5000;
+  static constexpr uint64_t kMismatchLogCap = 32;
+  auto getNodeKindTag = [](const SVF::SVFGNode *N) -> const char * {
+    if (!N)
+      return "null";
+    if (isa<SVF::StmtSVFGNode>(N))
+      return "stmt";
+    if (isa<SVF::IntraMSSAPHISVFGNode>(N))
+      return "intra-mssaphi";
+    if (isa<SVF::InterMSSAPHISVFGNode>(N))
+      return "inter-mssaphi";
+    if (isa<SVF::FormalINSVFGNode>(N))
+      return "formalin";
+    if (isa<SVF::FormalOUTSVFGNode>(N))
+      return "formalout";
+    if (isa<SVF::ActualINSVFGNode>(N))
+      return "actualin";
+    if (isa<SVF::ActualOUTSVFGNode>(N))
+      return "actualout";
+    return "other";
+  };
+  if (StepsDbg) {
+    errs() << "[DPPRule15] steps.fwd.start"
+           << " func=" << (Func ? Func->getName() : StringRef("<null>"))
+           << " def_node_id=" << static_cast<uint64_t>(DefNode->getId())
+           << " def_node_kind=" << getNodeKindTag(DefNode)
+           << " def_inst=";
+    if (const Instruction *DI = getNodeInst(DefNode))
+      errs() << *DI;
+    else
+      errs() << "<null>";
+    errs() << " slice_anchor=";
+    if (AnchorInstForSlice)
+      errs() << *AnchorInstForSlice;
+    else
+      errs() << "<null>";
+    errs() << "\n";
+  }
+
   struct WorkItem {
     const SVF::SVFGNode *Node = nullptr;
     llvm::SmallVector<PtrStageStep, 8> Steps;
@@ -3155,40 +3338,86 @@ static void collectForwardStepsFromDefOrigin(
 
   size_t Head = 0;
   while (Head < WL.size()) {
+    ++PopCnt;
+    const uint64_t CurWL = static_cast<uint64_t>(WL.size() - Head);
+    if (CurWL > MaxWorklist)
+      MaxWorklist = CurWL;
     WorkItem Item = WL[Head++];
     const SVF::SVFGNode *Cur = Item.Node;
     llvm::SmallVector<PtrStageStep, 8> CurSteps = Item.Steps;
     bool SawFormalOut = Item.SawFormalOut;
     bool SawActualOut = Item.SawActualOut;
     const Value *TailVal = Item.TailVal;
-    if (!Cur)
+    if (!Cur) {
+      ++NullNodeSkipCnt;
       continue;
+    }
+
+    if (StepsDbg && (PopCnt % kStepsProgressInterval == 0)) {
+      errs() << "[DPPRule15] steps.fwd.progress"
+             << " func=" << (Func ? Func->getName() : StringRef("<null>"))
+             << " popped=" << PopCnt
+             << " wl_pending=" << (WL.size() - Head)
+             << " visited_states=" << Visited.size()
+             << " cur_node_id=" << static_cast<uint64_t>(Cur->getId())
+             << " cur_kind=" << getNodeKindTag(Cur)
+             << " cur_steps=" << CurSteps.size() << "\n";
+    }
 
     const SVF::ICFGNode *IC = Cur->getICFGNode();
-    if (IC && IC->getFun() && IC->getFun() != getSVFFunction(Func))
+    if (IC && IC->getFun() && IC->getFun() != getSVFFunction(Func)) {
+      ++FuncBoundarySkipCnt;
       continue;
+    }
 
     const Instruction *CurInst = getNodeInst(Cur);
     if (AnchorInstForSlice && CurInst && CurInst != AnchorInstForSlice) {
-      if (!isInstructionForwardReachableInFunction(AnchorInstForSlice, CurInst))
+      if (!isInstructionForwardReachableInFunction(AnchorInstForSlice, CurInst)) {
+        ++SliceReachSkipCnt;
         continue;
+      }
     }
     if (AnchorInstForSlice && CurInst &&
         (isa<LoadInst>(CurInst) || isa<StoreInst>(CurInst))) {
       FormalOutBackwardMatch BM = collectBackwardMatchToDefOriginFromNode(
           Cur, Func, SliceDefOriginValue, SliceDefOriginMSSAPhiId, 16,
           /*RequireSawStepForOriginMatch=*/false);
-      if (!BM.Related)
+      if (!BM.Related) {
+        ++SliceBackwardSkipCnt;
         continue;
+      }
     }
     bool RecordedUse = false;
     bool IsValStoreNode = false;
+    bool StopByMismatch = false;
     const bool IsDefNode = (Cur == DefNode);
     if (CurInst) {
       const bool StepMismatch = isStepNodeInstMismatch(Cur, CurInst);
+      const bool IsMSSAPhiNode =
+          isa<SVF::IntraMSSAPHISVFGNode>(Cur) ||
+          isa<SVF::InterMSSAPHISVFGNode>(Cur);
       if (StepMismatch) {
-        // 该节点为“节点类型/指令语义不一致”的建模节点，跳过本节点语义判定，
-        // 仅继续沿 SVFG 边遍历，不在此处落入 use/propagation 记录。
+        ++MismatchCnt;
+        if (StepsDbg && MismatchLogCnt < kMismatchLogCap) {
+          ++MismatchLogCnt;
+          errs() << "[DPPRule15] steps.fwd.mismatch"
+                 << " func="
+                 << (Func ? Func->getName() : StringRef("<null>"))
+                 << " node_id=" << static_cast<uint64_t>(Cur->getId())
+                 << " node_kind=" << getNodeKindTag(Cur)
+                 << " inst=" << *CurInst
+                 << " action="
+                 << (IsMSSAPhiNode ? "skip-semantics-continue"
+                                   : "skip-semantics-stop")
+                 << "\n";
+        }
+        // 中文注释：普通 mismatch 节点硬终止当前路径；
+        // 但 MSSAPHI 仅作为内存版本合流点，允许跳过语义后继续沿边扩展，
+        // 避免因 ICFG 回退指令（如控制变量 load）导致误截断后续真实 use。
+        if (!IsMSSAPhiNode) {
+          StopByMismatch = true;
+          ++MismatchStopCnt;
+        }
       } else if (isa<CastInst>(CurInst)) {
         // cast 只用于跳过，不进入 steps（避免把类型转换当成访问路径）。
         TailVal = CurInst;
@@ -3301,10 +3530,15 @@ static void collectForwardStepsFromDefOrigin(
         }
       }
     }
-    if (RecordedUse)
+    if (StopByMismatch)
       continue;
+    if (RecordedUse) {
+      ++RecordedUseStopCnt;
+      continue;
+    }
 
     if (IsValStoreNode) {
+      ++ValStoreStopCnt;
       // 临时收敛：valst 仅记步，不做后续扩展（包括跨函数扩展）。
       // 先保留当前 steps，后续是否恢复 collectValStoreExpansion 再评估。
       //
@@ -3340,12 +3574,17 @@ static void collectForwardStepsFromDefOrigin(
     bool EnqueuedEdge = false;
     for (auto ItE = Cur->OutEdgeBegin(), EndE = Cur->OutEdgeEnd(); ItE != EndE;
          ++ItE) {
+      ++EdgeScanCnt;
       const SVF::SVFGEdge *E = *ItE;
-      if (!E || !(E->isIntraVFGEdge() || E->isIndirectVFGEdge()))
+      if (!E || !(E->isIntraVFGEdge() || E->isIndirectVFGEdge())) {
+        ++EdgeFilteredCnt;
         continue;
+      }
       const SVF::SVFGNode *Dst = E->getDstNode();
-      if (!Dst)
+      if (!Dst) {
+        ++EdgeFilteredCnt;
         continue;
+      }
       size_t Key = hash_combine(Dst, hashSteps(CurSteps), SawFormalOut,
                                 SawActualOut);
       if (Visited.insert(Key).second) {
@@ -3353,12 +3592,45 @@ static void collectForwardStepsFromDefOrigin(
         Copy.append(CurSteps.begin(), CurSteps.end());
         WL.push_back({Dst, std::move(Copy), SawFormalOut, SawActualOut, TailVal});
         EnqueuedEdge = true;
+        ++EdgeEnqueueCnt;
+      } else {
+        ++EdgeVisitedDupCnt;
       }
     }
     if (!EnqueuedEdge && Cur != DefNode) {
       // DefNode 自身不保留叶子路径，避免产生空 steps 的占位记录。
       addStepsUnique(OutSteps, CurSteps, {});
+      ++LeafStopCnt;
     }
+  }
+
+  if (StepsDbg) {
+    const auto StepsDone = SteadyClock::now();
+    errs() << "[DPPRule15] steps.fwd.done"
+           << " func=" << (Func ? Func->getName() : StringRef("<null>"))
+           << " ms=" << elapsedMs(StepsStart, StepsDone)
+           << " popped=" << PopCnt
+           << " max_wl=" << MaxWorklist
+           << " visited_states=" << Visited.size()
+           << " out_steps_before=" << OutStepsBefore
+           << " out_steps_after=" << OutSteps.size()
+           << " out_steps_added=" << (OutSteps.size() - OutStepsBefore)
+           << " mismatch_cnt=" << MismatchCnt
+           << " mismatch_logged=" << MismatchLogCnt
+           << " mismatch_stopped=" << MismatchStopCnt
+           << " mismatch_suppressed="
+           << ((MismatchCnt > MismatchLogCnt) ? (MismatchCnt - MismatchLogCnt) : 0)
+           << " stop_use=" << RecordedUseStopCnt
+           << " stop_valstore=" << ValStoreStopCnt
+           << " stop_leaf=" << LeafStopCnt
+           << " skip_null=" << NullNodeSkipCnt
+           << " skip_func_boundary=" << FuncBoundarySkipCnt
+           << " skip_slice_reach=" << SliceReachSkipCnt
+           << " skip_slice_backward=" << SliceBackwardSkipCnt
+           << " edge_scan=" << EdgeScanCnt
+           << " edge_filtered=" << EdgeFilteredCnt
+           << " edge_dup=" << EdgeVisitedDupCnt
+           << " edge_enqueue=" << EdgeEnqueueCnt << "\n";
   }
 }
 
@@ -4400,6 +4672,7 @@ static void collectActualInAndActualOutFromFormalIn(
                   E->isCallVFGEdge() || E->isRetVFGEdge()))
         continue;
       const SVF::SVFGNode *Src = E->getSrcNode();
+      // 中文注释：formalin 回溯保持严格语义，只允许跨过程核心节点与 mssaphi。
       if (!Src || !isAliasXProcCoreNode(Src))
         continue;
       SVF::NodeID Sid = Src->getId();
@@ -4546,6 +4819,80 @@ static bool collectSingleAliasOriginFromActualOutSeed(
   return false;
 }
 
+// 中文注释：当没有 actualout seed 时，从 actualin 直接后向找 origin（store/mssaphi+stores）。
+// 该路径用于“后向链存在，但未形成 out 节点”的场景，避免 aliasxproc 早停。
+static bool collectSingleAliasOriginFromActualInSeed(
+    SVF::NodeID SeedActualInId, SVF::SVFG *Svfg, AliasOrigin &OutOrigin,
+    llvm::SmallVectorImpl<SVF::NodeID> *OutMSSAPhiNodeIds = nullptr) {
+  OutOrigin = AliasOrigin{};
+  if (!Svfg || SeedActualInId == kInvalidSVFGNodeId ||
+      !Svfg->hasSVFGNode(SeedActualInId))
+    return false;
+
+  struct WorkItem {
+    SVF::NodeID NodeId = kInvalidSVFGNodeId;
+    unsigned Depth = 0;
+  };
+  static constexpr unsigned kMaxDepth = 32;
+  llvm::SmallVector<WorkItem, 64> WL;
+  DenseSet<SVF::NodeID> Visited;
+  WL.push_back({SeedActualInId, 0});
+  Visited.insert(SeedActualInId);
+
+  size_t Head = 0;
+  while (Head < WL.size()) {
+    WorkItem It = WL[Head++];
+    if (It.NodeId == kInvalidSVFGNodeId || It.Depth > kMaxDepth)
+      continue;
+    const SVF::SVFGNode *Cur = Svfg->getSVFGNode(It.NodeId);
+    if (!Cur)
+      continue;
+
+    if ((isa<SVF::IntraMSSAPHISVFGNode>(Cur) ||
+         isa<SVF::InterMSSAPHISVFGNode>(Cur)) &&
+        OutMSSAPhiNodeIds)
+      appendNodeIdUnique(*OutMSSAPhiNodeIds, It.NodeId);
+
+    if (const auto *Stmt = dyn_cast<SVF::StmtSVFGNode>(Cur)) {
+      if (isa<StoreInst>(Stmt->getInst())) {
+        OutOrigin.OriginNodeId = It.NodeId;
+        OutOrigin.Kind = AliasOriginKind::Store;
+        return true;
+      }
+    }
+    if (isa<SVF::IntraMSSAPHISVFGNode>(Cur) ||
+        isa<SVF::InterMSSAPHISVFGNode>(Cur)) {
+      llvm::SmallVector<SVF::NodeID, 8> Stores;
+      collectStoresBehindMSSAPhi(It.NodeId, Svfg, Stores);
+      if (!Stores.empty()) {
+        OutOrigin.OriginNodeId = It.NodeId;
+        OutOrigin.Kind = AliasOriginKind::MSSAPhiWithStores;
+        OutOrigin.MSSAPhiId = static_cast<int>(It.NodeId);
+        OutOrigin.RelatedStoreNodeIds.append(Stores.begin(), Stores.end());
+        return true;
+      }
+    }
+
+    for (auto IE = Cur->InEdgeBegin(), IEnd = Cur->InEdgeEnd(); IE != IEnd;
+         ++IE) {
+      const SVF::SVFGEdge *E = *IE;
+      if (!E || !(E->isIntraVFGEdge() || E->isIndirectVFGEdge() ||
+                  E->isCallVFGEdge() || E->isRetVFGEdge()))
+        continue;
+      const SVF::SVFGNode *Src = E->getSrcNode();
+      if (!Src)
+        continue;
+      if (!(isAliasXProcCoreNode(Src) || isAliasBridgeStmtNode(Src)))
+        continue;
+      const SVF::NodeID Sid = Src->getId();
+      if (!Visited.insert(Sid).second)
+        continue;
+      WL.push_back({Sid, It.Depth + 1});
+    }
+  }
+  return false;
+}
+
 struct AliasValStoreCandidate {
   SVF::NodeID StartStoreId = kInvalidSVFGNodeId;
   const Instruction *DefInst = nullptr;
@@ -4561,10 +4908,12 @@ struct AliasFrontierSemantics {
   bool HasUse = false;
   bool HasValStore = false;
   bool HasKillCandidate = false;
+  bool HasDeallocCall = false;
   bool HasControlOnlyLoad = false;
   llvm::SmallVector<const Instruction *, 8> UseInsts;
   llvm::SmallVector<const Instruction *, 8> ValStoreInsts;
   llvm::SmallVector<const StoreInst *, 8> KillStores;
+  llvm::SmallVector<const Instruction *, 8> DeallocInsts;
 };
 
 struct AliasMustKillResult {
@@ -4735,7 +5084,7 @@ static void collectStoreIncomingAnchors(
 // 1) value operand 为 null/常量：直接 kill；
 // 2) ptr-load 有 formalin 且 val-load 无 formalin：kill；
 // 3) val-load 有 formalin 且 ptr-load 无 formalin：valstore；
-// 4) 其他不确定：按 valstore（unknown->valstore）。
+// 4) 其他不确定：按 kill（unknown->kill）。
 static void classifyStoreByIncomingValOp(const StoreInst *SI,
                                          const SVF::SVFGNode *StoreNode,
                                          bool &IsKill, bool &IsValStore) {
@@ -4782,8 +5131,8 @@ static void classifyStoreByIncomingValOp(const StoreInst *SI,
     return;
   }
 
-  // unknown 或双侧同时命中时，按 valstore。
-  IsValStore = true;
+  // unknown 或双侧同时命中时，按 kill。
+  IsKill = true;
 }
 
 // 中文注释：从单个 valstore 出发，仅收集“首次可达”的 actualout 作为 seed。
@@ -5824,6 +6173,25 @@ static AliasFrontierSemantics analyzeAliasFrontierSemantics(
                  << " kind=valstore"
                  << " inst=" << *SI << "\n";
         }
+      } else if (const auto *CB = dyn_cast<CallBase>(I)) {
+        // 中文注释：记录 frontier 语义里的 dealloc 指令，供“有后向 out 时仅看二次 free”裁决。
+        if (DPPRule15G::isDeallocCall(CB)) {
+          S.HasDeallocCall = true;
+          bool Seen = false;
+          for (const Instruction *EI : S.DeallocInsts) {
+            if (EI == I) {
+              Seen = true;
+              break;
+            }
+          }
+          if (!Seen)
+            S.DeallocInsts.push_back(I);
+          errs() << "[DPPRule15] aliasxproc.frontier.trace.hit"
+                 << " frontier=" << static_cast<uint64_t>(FrontierId)
+                 << " node=" << static_cast<uint64_t>(It.NodeId)
+                 << " kind=dealloc"
+                 << " inst=" << *I << "\n";
+        }
       }
     }
 
@@ -5950,6 +6318,7 @@ static AliasFrontierSemantics analyzeAliasFrontierSemantics(
          << " use_cnt=" << S.UseInsts.size()
          << " valstore_cnt=" << S.ValStoreInsts.size()
          << " kill_store_cnt=" << S.KillStores.size()
+         << " dealloc_cnt=" << S.DeallocInsts.size()
          << " control_only_load=" << (S.HasControlOnlyLoad ? 1 : 0)
          << " first_use=";
   if (!S.UseInsts.empty())
@@ -5966,9 +6335,92 @@ static AliasFrontierSemantics analyzeAliasFrontierSemantics(
     errs() << *S.KillStores.front();
   else
     errs() << "<null>";
+  errs() << " first_dealloc=";
+  if (!S.DeallocInsts.empty())
+    errs() << *S.DeallocInsts.front();
+  else
+    errs() << "<null>";
   errs() << "\n";
 
   return S;
+}
+
+// 中文注释：二次 free 检查。
+// 从 Anchor 指令出发，若存在路径在遇到 kill-store 之前先到达 dealloc，则判风险。
+static bool checkSecondFreeBeforeKillFromCallsite(
+    const Instruction *AnchorInst, ArrayRef<const Instruction *> DeallocInsts,
+    ArrayRef<const StoreInst *> KillStores, const Instruction *&OutSecondFree) {
+  OutSecondFree = nullptr;
+  if (!AnchorInst || !AnchorInst->getFunction() || DeallocInsts.empty())
+    return false;
+  const Function *F = AnchorInst->getFunction();
+  DenseSet<const Instruction *> FreeSet;
+  DenseSet<const Instruction *> KillSet;
+  for (const Instruction *I : DeallocInsts) {
+    if (!I || I->getFunction() != F || I == AnchorInst)
+      continue;
+    FreeSet.insert(I);
+  }
+  for (const StoreInst *SI : KillStores) {
+    if (!SI || SI->getFunction() != F)
+      continue;
+    KillSet.insert(SI);
+  }
+  if (FreeSet.empty())
+    return false;
+
+  enum class PathRes : uint8_t {
+    HitSecondFree = 0,
+    HitKill = 1,
+    NoEvent = 2
+  };
+  std::function<PathRes(const BasicBlock *, const Instruction *,
+                        SmallPtrSetImpl<const BasicBlock *> &)>
+      DFS = [&](const BasicBlock *BB, const Instruction *StartI,
+                SmallPtrSetImpl<const BasicBlock *> &PathVisited) -> PathRes {
+    if (!BB)
+      return PathRes::NoEvent;
+    if (!PathVisited.insert(BB).second)
+      return PathRes::NoEvent;
+
+    bool Started = (StartI == nullptr);
+    for (const Instruction &I : *BB) {
+      if (!Started) {
+        if (&I == StartI)
+          Started = true;
+        continue;
+      }
+      if (FreeSet.count(&I)) {
+        OutSecondFree = &I;
+        PathVisited.erase(BB);
+        return PathRes::HitSecondFree;
+      }
+      if (KillSet.count(&I)) {
+        PathVisited.erase(BB);
+        return PathRes::HitKill;
+      }
+    }
+    if (succ_empty(BB)) {
+      PathVisited.erase(BB);
+      return PathRes::NoEvent;
+    }
+    bool AnyNoEvent = false;
+    for (const BasicBlock *Succ : successors(BB)) {
+      PathRes SR = DFS(Succ, nullptr, PathVisited);
+      if (SR == PathRes::HitSecondFree) {
+        PathVisited.erase(BB);
+        return PathRes::HitSecondFree;
+      }
+      if (SR == PathRes::NoEvent)
+        AnyNoEvent = true;
+    }
+    PathVisited.erase(BB);
+    return AnyNoEvent ? PathRes::NoEvent : PathRes::HitKill;
+  };
+
+  SmallPtrSet<const BasicBlock *, 32> PathVisited;
+  const PathRes R = DFS(AnchorInst->getParent(), AnchorInst, PathVisited);
+  return R == PathRes::HitSecondFree;
 }
 
 // must-kill：从 actualin 调用点出发，所有路径先到 kill，且中间没有 frontier 的 load/valstore。
@@ -6313,6 +6765,293 @@ static void collectAliasReachableCallChainsFromActualOutSeed(
   }
 }
 
+// 中文注释：在指定函数内选择 must-kill 锚点，优先后向链中“最深且位于该函数”的 callsite。
+static const Instruction *selectMustKillAnchorInstForFunction(
+    ArrayRef<AliasActualInCtx> ExpectedChain, const Function *F,
+    const Instruction *RootFreeAnchorInst, const Instruction *RootNearestLoadInst,
+    const AliasActualInCtx **OutPickedCtx = nullptr) {
+  if (OutPickedCtx)
+    *OutPickedCtx = nullptr;
+  if (F) {
+    for (const AliasActualInCtx &C : ExpectedChain) {
+      if (!C.Call)
+        continue;
+      const Instruction *CI = static_cast<const Instruction *>(C.Call);
+      if (!CI || CI->getFunction() != F)
+        continue;
+      if (OutPickedCtx)
+        *OutPickedCtx = &C;
+      return CI;
+    }
+  }
+  if (RootFreeAnchorInst && (!F || RootFreeAnchorInst->getFunction() == F))
+    return RootFreeAnchorInst;
+  if (RootNearestLoadInst && (!F || RootNearestLoadInst->getFunction() == F))
+    return RootNearestLoadInst;
+  return nullptr;
+}
+
+// 中文注释：把 frontier 语义收敛到指定函数内，避免跨函数节点干扰浅层裁决。
+static AliasFrontierSemantics filterAliasSemanticsByFunction(
+    const AliasFrontierSemantics &In, const Function *F) {
+  if (!F)
+    return In;
+  AliasFrontierSemantics Out;
+  Out.HasControlOnlyLoad = In.HasControlOnlyLoad;
+  for (const Instruction *I : In.UseInsts) {
+    if (I && I->getFunction() == F) {
+      Out.HasUse = true;
+      Out.UseInsts.push_back(I);
+    }
+  }
+  for (const Instruction *I : In.ValStoreInsts) {
+    if (I && I->getFunction() == F) {
+      Out.HasValStore = true;
+      Out.ValStoreInsts.push_back(I);
+    }
+  }
+  for (const StoreInst *SI : In.KillStores) {
+    if (SI && SI->getFunction() == F) {
+      Out.HasKillCandidate = true;
+      Out.KillStores.push_back(SI);
+    }
+  }
+  for (const Instruction *I : In.DeallocInsts) {
+    if (I && I->getFunction() == F) {
+      Out.HasDeallocCall = true;
+      Out.DeallocInsts.push_back(I);
+    }
+  }
+  return Out;
+}
+
+// 中文注释：origin 所在函数内浅层裁决（兜底路径）。
+// 用于“无 actualout seed / 无 valstore 候选”时仍可在 start-store 函数内判 use/kill。
+static bool evaluateAliasRiskFromStartStoreLocalShallow(
+    SVF::NodeID StartStoreId, const Function *DefFunc,
+    ArrayRef<AliasActualInCtx> ExpectedChain, const Instruction *RootFreeAnchorInst,
+    const Instruction *RootNearestLoadInst, bool OnlySecondFreeMode,
+    SVF::SVFG *Svfg,
+    AliasXProcRiskVerdict &OutVerdict) {
+  if (!Svfg || StartStoreId == kInvalidSVFGNodeId || !Svfg->hasSVFGNode(StartStoreId))
+    return false;
+
+  AliasFrontierSemantics Raw = analyzeAliasFrontierSemantics(StartStoreId, Svfg);
+  AliasFrontierSemantics S = filterAliasSemanticsByFunction(Raw, DefFunc);
+  if (!S.HasUse && !S.HasValStore)
+    return false;
+
+  const AliasActualInCtx *PickedCtx = nullptr;
+  const Instruction *AnchorInst = selectMustKillAnchorInstForFunction(
+      ExpectedChain, DefFunc, RootFreeAnchorInst, RootNearestLoadInst,
+      &PickedCtx);
+  AliasMustKillResult MK;
+  errs() << "[DPPRule15] aliasxproc.local-shallow"
+         << " start_store_id=" << static_cast<uint64_t>(StartStoreId)
+         << " func=" << (DefFunc ? DefFunc->getName() : StringRef("<null>"))
+         << " secondfree_mode=" << (OnlySecondFreeMode ? 1 : 0)
+         << " use=" << (S.HasUse ? 1 : 0)
+         << " valstore=" << (S.HasValStore ? 1 : 0)
+         << " killcand=" << (S.HasKillCandidate ? 1 : 0)
+         << " dealloc=" << (S.HasDeallocCall ? 1 : 0)
+         << " mustkill=" << (MK.MustKill ? 1 : 0)
+         << " anchor=";
+  if (AnchorInst)
+    errs() << *AnchorInst;
+  else
+    errs() << "<null>";
+  errs() << "\n";
+
+  // 中文注释：无锚点时无法进行“free->kill/use”的时序裁决。
+  // 按用户要求此场景直接视为安全，不以 use/valstore 触发风险。
+  if (!AnchorInst) {
+    errs() << "[DPPRule15] aliasxproc.local-shallow.skip"
+           << " reason=no-anchor"
+           << " start_store_id=" << static_cast<uint64_t>(StartStoreId)
+           << " func=" << (DefFunc ? DefFunc->getName() : StringRef("<null>"))
+           << "\n";
+    return false;
+  }
+
+  llvm::SmallVector<const Instruction *, 16> Blocking;
+  Blocking.append(S.UseInsts.begin(), S.UseInsts.end());
+  Blocking.append(S.ValStoreInsts.begin(), S.ValStoreInsts.end());
+  MK = checkAliasMustKillFromCallsite(AnchorInst, S.KillStores, Blocking);
+
+  if (OnlySecondFreeMode) {
+    const Instruction *SecondFree = nullptr;
+    const bool HitSecondFree = checkSecondFreeBeforeKillFromCallsite(
+        AnchorInst, S.DeallocInsts, S.KillStores, SecondFree);
+    errs() << "[DPPRule15] aliasxproc.local-shallow.secondfree"
+           << " start_store_id=" << static_cast<uint64_t>(StartStoreId)
+           << " hit=" << (HitSecondFree ? 1 : 0)
+           << " second_free=";
+    if (SecondFree)
+      errs() << *SecondFree;
+    else
+      errs() << "<null>";
+    errs() << "\n";
+    if (!HitSecondFree)
+      return false;
+    OutVerdict.Triggered = true;
+    if (!OutVerdict.EvidenceInst)
+      OutVerdict.EvidenceInst = SecondFree;
+    appendFuncUnique(OutVerdict.TraceFuncs, DefFunc);
+    if (PickedCtx && PickedCtx->Call)
+      appendCallUnique(OutVerdict.TraceCalls, PickedCtx->Call);
+    appendNodeIdUnique(OutVerdict.OriginStoreNodeIds, StartStoreId);
+    if (PickedCtx)
+      appendNodeIdUnique(OutVerdict.ActualInNodeIds, PickedCtx->ActualInId);
+    return true;
+  }
+
+  if ((S.HasUse || S.HasValStore) && !MK.MustKill) {
+    OutVerdict.Triggered = true;
+    OutVerdict.HasSplitValStore |= S.HasValStore;
+    if (!OutVerdict.EvidenceInst) {
+      OutVerdict.EvidenceInst = !S.UseInsts.empty()
+                                    ? S.UseInsts.front()
+                                    : (!S.ValStoreInsts.empty()
+                                           ? S.ValStoreInsts.front()
+                                           : nullptr);
+    }
+    appendFuncUnique(OutVerdict.TraceFuncs, DefFunc);
+    if (PickedCtx && PickedCtx->Call)
+      appendCallUnique(OutVerdict.TraceCalls, PickedCtx->Call);
+    appendNodeIdUnique(OutVerdict.OriginStoreNodeIds, StartStoreId);
+    if (PickedCtx)
+      appendNodeIdUnique(OutVerdict.ActualInNodeIds, PickedCtx->ActualInId);
+    return true;
+  }
+  return false;
+}
+
+// 中文注释：direct-consume 路径。
+// 当后向链能到 actualin/formalin，但没有 actualout seed 时，直接在最深层做 use/kill 裁决。
+static bool evaluateAliasRiskDirectFromExpectedChain(
+    ArrayRef<AliasActualInCtx> ExpectedChain, SVF::SVFG *Svfg,
+    const Instruction *RootFreeAnchorInst, const Instruction *RootNearestLoadInst,
+    bool OnlySecondFreeMode,
+    AliasXProcRiskVerdict &OutVerdict) {
+  if (!Svfg || ExpectedChain.empty())
+    return false;
+
+  for (size_t Idx = 0; Idx < ExpectedChain.size(); ++Idx) {
+    const AliasActualInCtx &Ctx = ExpectedChain[Idx];
+    if (Ctx.ActualInId == kInvalidSVFGNodeId || !Svfg->hasSVFGNode(Ctx.ActualInId))
+      continue;
+
+    llvm::SmallVector<SVF::NodeID, 4> FormalIns;
+    collectFormalInFrontiersFromActualIn(Ctx.ActualInId, Svfg, FormalIns);
+    if (FormalIns.empty())
+      FormalIns.push_back(kInvalidSVFGNodeId);
+
+    for (SVF::NodeID Fid : FormalIns) {
+      const SVF::NodeID FrontierId =
+          (Fid == kInvalidSVFGNodeId) ? Ctx.ActualInId : Fid;
+      AliasFrontierSemantics S = analyzeAliasFrontierSemantics(FrontierId, Svfg);
+
+      const Function *FrontierFunc = Ctx.Func;
+      if (Fid != kInvalidSVFGNodeId && Svfg->hasSVFGNode(Fid)) {
+        if (const auto *FIN =
+                dyn_cast_or_null<SVF::FormalINSVFGNode>(Svfg->getSVFGNode(Fid))) {
+          const SVF::SVFFunction *SF = FIN->getFun();
+          if (SF)
+            FrontierFunc = SF->getLLVMFun();
+        }
+      }
+
+      AliasActualInLayer L;
+      L.ActualInId = Ctx.ActualInId;
+      L.FormalInId = (Fid == kInvalidSVFGNodeId) ? kInvalidSVFGNodeId : Fid;
+      L.Call = Ctx.Call;
+      L.Func = Ctx.Func;
+      L.ChainIndex = static_cast<int>(Idx);
+      const AliasMustKillAnchorPick AnchorPick = selectMustKillAnchorInstForLayer(
+          L, &Ctx, ExpectedChain, FrontierFunc, RootFreeAnchorInst,
+          RootNearestLoadInst);
+
+      llvm::SmallVector<const Instruction *, 16> Blocking;
+      Blocking.append(S.UseInsts.begin(), S.UseInsts.end());
+      Blocking.append(S.ValStoreInsts.begin(), S.ValStoreInsts.end());
+      AliasMustKillResult MK =
+          checkAliasMustKillFromCallsite(AnchorPick.Inst, S.KillStores, Blocking);
+      errs() << "[DPPRule15] aliasxproc.direct.layer"
+             << " actualin=" << static_cast<uint64_t>(Ctx.ActualInId)
+             << " formalin=" << static_cast<uint64_t>(Fid)
+             << " secondfree_mode=" << (OnlySecondFreeMode ? 1 : 0)
+             << " use=" << (S.HasUse ? 1 : 0)
+             << " valstore=" << (S.HasValStore ? 1 : 0)
+             << " killcand=" << (S.HasKillCandidate ? 1 : 0)
+             << " dealloc=" << (S.HasDeallocCall ? 1 : 0)
+             << " mustkill=" << (MK.MustKill ? 1 : 0)
+             << " anchor_kind=" << AnchorPick.Kind
+             << " anchor=";
+      if (AnchorPick.Inst)
+        errs() << *AnchorPick.Inst;
+      else
+        errs() << "<null>";
+      errs() << "\n";
+
+      // 中文注释：无锚点时无法证明时序关系，按“安全兜底”跳过本层。
+      if (!AnchorPick.Inst) {
+        errs() << "[DPPRule15] aliasxproc.direct.skip"
+               << " reason=no-anchor"
+               << " actualin=" << static_cast<uint64_t>(Ctx.ActualInId)
+               << " formalin=" << static_cast<uint64_t>(Fid) << "\n";
+        continue;
+      }
+
+      if (OnlySecondFreeMode) {
+        const Instruction *SecondFree = nullptr;
+        const bool HitSecondFree = checkSecondFreeBeforeKillFromCallsite(
+            AnchorPick.Inst, S.DeallocInsts, S.KillStores, SecondFree);
+        errs() << "[DPPRule15] aliasxproc.direct.secondfree"
+               << " actualin=" << static_cast<uint64_t>(Ctx.ActualInId)
+               << " formalin=" << static_cast<uint64_t>(Fid)
+               << " hit=" << (HitSecondFree ? 1 : 0)
+               << " second_free=";
+        if (SecondFree)
+          errs() << *SecondFree;
+        else
+          errs() << "<null>";
+        errs() << "\n";
+        if (HitSecondFree) {
+          OutVerdict.Triggered = true;
+          if (!OutVerdict.EvidenceInst)
+            OutVerdict.EvidenceInst = SecondFree;
+          appendNodeIdUnique(OutVerdict.ActualInNodeIds, Ctx.ActualInId);
+          if (Fid != kInvalidSVFGNodeId)
+            appendNodeIdUnique(OutVerdict.FormalInNodeIds, Fid);
+          appendFuncUnique(OutVerdict.TraceFuncs, FrontierFunc);
+          appendCallUnique(OutVerdict.TraceCalls, Ctx.Call);
+          return true;
+        }
+        continue;
+      }
+
+      if ((S.HasUse || S.HasValStore) && !MK.MustKill) {
+        OutVerdict.Triggered = true;
+        OutVerdict.HasSplitValStore |= S.HasValStore;
+        if (!OutVerdict.EvidenceInst) {
+          OutVerdict.EvidenceInst = !S.UseInsts.empty()
+                                        ? S.UseInsts.front()
+                                        : (!S.ValStoreInsts.empty()
+                                               ? S.ValStoreInsts.front()
+                                               : nullptr);
+        }
+        appendNodeIdUnique(OutVerdict.ActualInNodeIds, Ctx.ActualInId);
+        if (Fid != kInvalidSVFGNodeId)
+          appendNodeIdUnique(OutVerdict.FormalInNodeIds, Fid);
+        appendFuncUnique(OutVerdict.TraceFuncs, FrontierFunc);
+        appendCallUnique(OutVerdict.TraceCalls, Ctx.Call);
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 static bool evaluateAliasRiskFromCandidateDeepestFirst(
     const AliasValStoreCandidate &Cand, ArrayRef<AliasActualInCtx> ExpectedChain,
     const Instruction *RootFreeAnchorInst, const Instruction *RootNearestLoadInst,
@@ -6385,12 +7124,26 @@ static bool evaluateAliasRiskFromCandidateDeepestFirst(
                << " seed=" << static_cast<uint64_t>(AOSeed) << "\n";
         continue;
       }
+      // 中文注释：按用户要求禁用 candidate 的 fallback 裁决。
+      // 保留原代码结构与注释，避免后续改动误删除历史逻辑。
+      errs() << "[DPPRule15] aliasxproc.seed.skip"
+             << " reason=fallback-disabled"
+             << " seed=" << static_cast<uint64_t>(AOSeed) << "\n";
+      continue;
+#if 0
       // fallback：仅在没有期望链时，才对 actualout 本地语义做裁决。
       AliasFrontierSemantics S = analyzeAliasFrontierSemantics(AOSeed, Svfg);
       llvm::SmallVector<const Instruction *, 16> Blocking;
       Blocking.append(S.UseInsts.begin(), S.UseInsts.end());
       Blocking.append(S.ValStoreInsts.begin(), S.ValStoreInsts.end());
       const Instruction *CallI = getCallInstFromActualOutSeed(AOSeed, Svfg);
+      // 中文注释：candidate fallback 无锚点时不做风险触发，避免 anchor=null 误报。
+      if (!CallI) {
+        errs() << "[DPPRule15] aliasxproc.seed.skip"
+               << " reason=no-anchor"
+               << " seed=" << static_cast<uint64_t>(AOSeed) << "\n";
+        continue;
+      }
       AliasMustKillResult MK =
           checkAliasMustKillFromCallsite(CallI, S.KillStores, Blocking);
       errs() << "[DPPRule15] aliasxproc.seed.fallback"
@@ -6412,6 +7165,7 @@ static bool evaluateAliasRiskFromCandidateDeepestFirst(
         return true;
       }
       continue;
+#endif
     }
 
     for (const AliasActualInLayer &L : Layers) {
@@ -6488,6 +7242,17 @@ static bool evaluateAliasRiskFromCandidateDeepestFirst(
              << " killcand=" << (S.HasKillCandidate ? 1 : 0)
              << " mustkill=" << (MK.MustKill ? 1 : 0) << "\n";
 
+      // 中文注释：分层裁决无锚点时直接跳过，不用 use/valstore 触发风险。
+      if (!AnchorPick.Inst) {
+        errs() << "[DPPRule15] aliasxproc.layer.skip"
+               << " reason=no-anchor"
+               << " seed=" << static_cast<uint64_t>(AOSeed)
+               << " actualin=" << static_cast<uint64_t>(L.ActualInId)
+               << " formalin=" << static_cast<uint64_t>(L.FormalInId)
+               << " chain=" << L.ChainIndex << "\n";
+        continue;
+      }
+
       // 规则：存在 use/传播（valstore）且不满足 must-kill，则判风险。
       if ((S.HasUse || S.HasValStore) && !MK.MustKill) {
         const Instruction *Ev = !S.UseInsts.empty()
@@ -6514,7 +7279,11 @@ static bool evaluateAliasXProcRiskFromOrigin(
     const AliasOrigin &Origin, const Function *FallbackFunc, SVF::SVFG *Svfg,
     ArrayRef<AliasActualInCtx> ExpectedChain,
     const Instruction *RootFreeAnchorInst, const Instruction *RootNearestLoadInst,
-    AliasXProcRiskVerdict &OutVerdict) {
+    bool OnlySecondFreeMode,
+    AliasXProcRiskVerdict &OutVerdict,
+    bool *OutAbortOnConstStartStore = nullptr) {
+  if (OutAbortOnConstStartStore)
+    *OutAbortOnConstStartStore = false;
   if (!Svfg || Origin.OriginNodeId == kInvalidSVFGNodeId ||
       !Svfg->hasSVFGNode(Origin.OriginNodeId))
     return false;
@@ -6539,6 +7308,25 @@ static bool evaluateAliasXProcRiskFromOrigin(
     const Function *DefFunc = DefInst ? DefInst->getFunction() : FallbackFunc;
     if (!DefFunc)
       continue;
+    // 中文注释：跨过程 aliasxproc 的 start-store 若写入常量/null，视为初始空值，
+    // 不再继续做“被释放指针”的跨过程扩展，避免无意义误报。
+    if (const auto *SI = dyn_cast_or_null<StoreInst>(DefInst)) {
+      const Value *SV = stripSlotCasts(SI->getValueOperand());
+      if (!SV)
+        SV = SI->getValueOperand();
+      if (isa_and_nonnull<Constant>(SV)) {
+        errs() << "[DPPRule15] aliasxproc.origin.skip"
+               << " reason=start-store-const-or-null"
+               << " func="
+               << (DefFunc ? DefFunc->getName() : StringRef("<null>"))
+               << " start_store_id=" << static_cast<uint64_t>(StartStoreId)
+               << " store=" << *SI << "\n";
+        // 中文注释：用户要求只要出现该 skip，就终止本锚点后续 aliasxproc。
+        if (OutAbortOnConstStartStore)
+          *OutAbortOnConstStartStore = true;
+        return false;
+      }
+    }
 
     StepsList Tmp;
     collectForwardStepsFromDefOrigin(DefNode, DefFunc, Svfg, Tmp);
@@ -6549,36 +7337,53 @@ static bool evaluateAliasXProcRiskFromOrigin(
         break;
       }
     }
-    if (!HasValStoreStepFlag)
-      continue;
+    bool CandidateUsable = false;
+    if (HasValStoreStepFlag) {
+      AliasValStoreCandidate Cand;
+      collectValStoreCandidateFromStartStore(StartStoreId, DefInst, DefFunc, Svfg,
+                                             Cand);
+      if (Cand.HasValStore && !Cand.ActualOutSeeds.empty()) {
+        CandidateUsable = true;
+        errs() << "[DPPRule15] aliasxproc.candidate"
+               << " func=" << (DefFunc ? DefFunc->getName() : StringRef("<null>"))
+               << " start_store_id=" << static_cast<uint64_t>(StartStoreId)
+               << " actualout_seeds=" << Cand.ActualOutSeeds.size()
+               << " has_valstore=" << (Cand.HasValStore ? 1 : 0)
+               << " start_store_inst=";
+        if (DefInst)
+          errs() << *DefInst;
+        else
+          errs() << "<null>";
+        errs() << " first_valstore_inst=";
+        if (Cand.FirstValStoreInst)
+          errs() << *Cand.FirstValStoreInst;
+        else
+          errs() << "<null>";
+        errs() << "\n";
 
-    AliasValStoreCandidate Cand;
-    collectValStoreCandidateFromStartStore(StartStoreId, DefInst, DefFunc, Svfg,
-                                           Cand);
-    if (!Cand.HasValStore || Cand.ActualOutSeeds.empty())
-      continue;
+        if (evaluateAliasRiskFromCandidateDeepestFirst(
+                Cand, ExpectedChain, RootFreeAnchorInst, RootNearestLoadInst, Svfg,
+                OutVerdict))
+          return true;
+      }
+    }
 
-    errs() << "[DPPRule15] aliasxproc.candidate"
-           << " func=" << (DefFunc ? DefFunc->getName() : StringRef("<null>"))
-           << " start_store_id=" << static_cast<uint64_t>(StartStoreId)
-           << " actualout_seeds=" << Cand.ActualOutSeeds.size()
-           << " has_valstore=" << (Cand.HasValStore ? 1 : 0)
-           << " start_store_inst=";
-    if (DefInst)
-      errs() << *DefInst;
-    else
-      errs() << "<null>";
-    errs() << " first_valstore_inst=";
-    if (Cand.FirstValStoreInst)
-      errs() << *Cand.FirstValStoreInst;
-    else
-      errs() << "<null>";
-    errs() << "\n";
-
-    if (evaluateAliasRiskFromCandidateDeepestFirst(
-            Cand, ExpectedChain, RootFreeAnchorInst, RootNearestLoadInst, Svfg,
-                                                   OutVerdict))
+    // 中文注释：按用户要求禁用 start-store 的 local-shallow 兜底裁决。
+    // 保留原逻辑代码（见下方 #if 0）仅用于后续核对，不再执行。
+    if (!CandidateUsable) {
+      errs() << "[DPPRule15] aliasxproc.local-shallow.skip"
+             << " reason=fallback-disabled"
+             << " start_store_id=" << static_cast<uint64_t>(StartStoreId)
+             << " func=" << (DefFunc ? DefFunc->getName() : StringRef("<null>"))
+             << "\n";
+    }
+#if 0
+    if (!CandidateUsable &&
+        evaluateAliasRiskFromStartStoreLocalShallow(
+            StartStoreId, DefFunc, ExpectedChain, RootFreeAnchorInst,
+            RootNearestLoadInst, OnlySecondFreeMode, Svfg, OutVerdict))
       return true;
+#endif
   }
   return false;
 }
@@ -6596,6 +7401,8 @@ struct AliasXProcIndependentResult {
   unsigned ActualOutSeedCount = 0;
   unsigned OriginCount = 0;
   unsigned OriginStoreCount = 0;
+  bool AbortByConstStartStore = false;
+  bool AbortByNoStartStore = false;
   AliasXProcRiskVerdict Verdict;
 };
 
@@ -6768,28 +7575,100 @@ static AliasXProcIndependentResult runIndependentAliasXProcRuleForFree(
     collectActualInAndActualOutFromFormalIn(FId, Svfg, ActualInCtx, ActualOutSeeds);
   R.ActualInCount = static_cast<unsigned>(ActualInCtx.size());
   R.ActualOutSeedCount = static_cast<unsigned>(ActualOutSeeds.size());
+  const bool HasBackwardOut = !ActualOutSeeds.empty();
   // 反转后向调用链，作为前向匹配的目标链（最深优先）。
   llvm::SmallVector<AliasActualInCtx, 16> ExpectedForwardChain;
   buildExpectedForwardChainFromBackwardActualIn(ActualInCtx,
                                                 ExpectedForwardChain);
 
+  // 第一阶段：常规路径（actualout seed -> origin -> 精细裁决）。
+  bool HasAnyStartStore = false;
   for (SVF::NodeID SeedId : ActualOutSeeds) {
     AliasOrigin Origin;
     if (!collectSingleAliasOriginFromActualOutSeed(SeedId, Svfg, Origin,
                                                    nullptr, nullptr))
       continue;
 
+    HasAnyStartStore = true;
     ++R.OriginCount;
     if (Origin.Kind == AliasOriginKind::Store) {
       ++R.OriginStoreCount;
     } else {
       R.OriginStoreCount += Origin.RelatedStoreNodeIds.size();
     }
+    bool AbortByConstOrigin = false;
     if (evaluateAliasXProcRiskFromOrigin(
             Origin, Func, Svfg, ExpectedForwardChain, R.RootFreeAnchorInst,
-            R.RootNearestLoadInst, R.Verdict))
+            R.RootNearestLoadInst, false, R.Verdict, &AbortByConstOrigin))
       break;
+    if (AbortByConstOrigin) {
+      R.AbortByConstStartStore = true;
+      return R;
+    }
   }
+
+  // 中文注释：按用户要求禁用“actualin->origin”的第二阶段兜底。
+  // 仅保留第一阶段（actualout seed 驱动）的主路径，避免兜底扩展带来噪声。
+  if (!R.Verdict.Triggered) {
+    errs() << "[DPPRule15] aliasxproc.stage2.skip"
+           << " reason=fallback-disabled"
+           << " has_backward_out=" << (HasBackwardOut ? 1 : 0)
+           << "\n";
+  }
+#if 0
+  if (!R.Verdict.Triggered) {
+    DenseSet<SVF::NodeID> TriedActualIn;
+    for (const AliasActualInCtx &C : ExpectedForwardChain) {
+      if (C.ActualInId == kInvalidSVFGNodeId ||
+          !TriedActualIn.insert(C.ActualInId).second)
+        continue;
+      AliasOrigin Origin;
+      if (!collectSingleAliasOriginFromActualInSeed(C.ActualInId, Svfg, Origin,
+                                                    nullptr))
+        continue;
+      HasAnyStartStore = true;
+      ++R.OriginCount;
+      if (Origin.Kind == AliasOriginKind::Store) {
+        ++R.OriginStoreCount;
+      } else {
+        R.OriginStoreCount += Origin.RelatedStoreNodeIds.size();
+      }
+      bool AbortByConstOrigin = false;
+      if (evaluateAliasXProcRiskFromOrigin(
+              Origin, Func, Svfg, ExpectedForwardChain, R.RootFreeAnchorInst,
+              R.RootNearestLoadInst, HasBackwardOut, R.Verdict,
+              &AbortByConstOrigin))
+        break;
+      if (AbortByConstOrigin) {
+        R.AbortByConstStartStore = true;
+        return R;
+      }
+    }
+  }
+#endif
+
+  // 中文注释：用户约束——没有 start store 时，整条 aliasxproc 不继续。
+  // 这样可避免在无源点场景进入 frontier/direct 产生噪声结果。
+  if (!HasAnyStartStore) {
+    R.AbortByNoStartStore = true;
+    return R;
+  }
+
+  // 中文注释：按用户要求禁用 direct-consume 兜底。
+  // 当前仅保留主路径结果，不再在第三阶段追加风险触发。
+  if (!R.Verdict.Triggered) {
+    errs() << "[DPPRule15] aliasxproc.stage3.skip"
+           << " reason=fallback-disabled"
+           << "\n";
+  }
+#if 0
+  if (!R.Verdict.Triggered) {
+    evaluateAliasRiskDirectFromExpectedChain(ExpectedForwardChain, Svfg,
+                                             R.RootFreeAnchorInst,
+                                             R.RootNearestLoadInst,
+                                             HasBackwardOut, R.Verdict);
+  }
+#endif
   return R;
 }
 
@@ -6881,6 +7760,12 @@ static ChainOutcome analyzeChainFromCall(
       return true;
     };
     if (A.UseInst != B.UseInst)
+      return false;
+    if (A.ContextAnchorInst != B.ContextAnchorInst)
+      return false;
+    if (A.ContextDefOriginInst != B.ContextDefOriginInst)
+      return false;
+    if (A.ContextDefOriginMSSAPhiId != B.ContextDefOriginMSSAPhiId)
       return false;
     // 中文注释：use 去重以“可打印路径 + in/out 节点 + use inst”为主，不按 CallBase* 地址区分。
     if (A.FuncPath.size() != B.FuncPath.size())
@@ -6996,6 +7881,14 @@ static ChainOutcome analyzeChainFromCall(
       errs() << "<null>";
     errs() << " mssaphi=" << SourceInfo.DefOriginMSSAPhiId << "\n";
   }
+
+  const auto *CurrentDefOriginInst =
+      dyn_cast_or_null<Instruction>(simplifyOriginValue(SourceInfo.DefOriginValue));
+  auto fillUseTraceContext = [&](UseTraceInfo &T) {
+    T.ContextAnchorInst = AnchorInst;
+    T.ContextDefOriginInst = CurrentDefOriginInst;
+    T.ContextDefOriginMSSAPhiId = SourceInfo.DefOriginMSSAPhiId;
+  };
 
   bool CECRPriorityKillApplied = false;
   const Instruction *CECRPriorityKillInst = nullptr;
@@ -7791,7 +8684,8 @@ static ChainOutcome analyzeChainFromCall(
           for (const Propagation &U : CalleeUses) {
             if (!U.Inst)
               continue;
-            if (!isCoveredByKillInFunction(U.Inst, CalleeKills, LazyCrceDTCaches)) {
+            if (!isCoveredByKillInFunction(U.Inst, CalleeKills, LazyCrceDTCaches,
+                                           AnchorInst)) {
               HasUncovered = true;
               break;
             }
@@ -9006,7 +9900,8 @@ static ChainOutcome analyzeChainFromCall(
               if (Callee2Cands.empty())
                 continue;
               // CRCE 场景：若该 actualparm 调用点已被 callee 内 kill 覆盖，则不再递归。
-              if (isCoveredByKillInFunction(CB2, MergedKillInsts, CrceDTCaches)) {
+              if (isCoveredByKillInFunction(CB2, MergedKillInsts, CrceDTCaches,
+                                            AnchorInst)) {
                 errs() << "[DPPRule15] crce.prune call=" << *CB2
                        << " by-kill=1\n";
                 continue;
@@ -9153,7 +10048,7 @@ static ChainOutcome analyzeChainFromCall(
           if (!U.Inst)
             continue;
           if (!isCoveredByKillInFunction(U.Inst, S.CalleeKillInsts,
-                                         CrceDTCaches))
+                                         CrceDTCaches, AnchorInst))
             ++UncoveredUses;
         }
         errs() << "[DPPRule15] crce.must-kill"
@@ -9361,7 +10256,8 @@ static ChainOutcome analyzeChainFromCall(
           for (const CallBase *CS : Rec->TraceCalls) {
             if (!CS)
               continue;
-            if (isCoveredByKillInFunction(CS, KillInsts, CrceDTCaches)) {
+            if (isCoveredByKillInFunction(CS, KillInsts, CrceDTCaches,
+                                          AnchorInst)) {
               OutCall = CS;
               return true;
             }
@@ -9377,8 +10273,8 @@ static ChainOutcome analyzeChainFromCall(
           bool CoveredParent = false;
           bool CoveredByTraceCall = false;
           if (U.Inst)
-            CoveredDirect =
-                isCoveredByKillInFunction(U.Inst, KillInsts, CrceDTCaches);
+            CoveredDirect = isCoveredByKillInFunction(U.Inst, KillInsts,
+                                                      CrceDTCaches, AnchorInst);
           const TrueUseRecord *Rec = getTrueUseRec(U);
           if (!CoveredDirect)
             CoveredParent = isCoveredByParentKill(U, Rec);
@@ -9489,6 +10385,7 @@ static ChainOutcome analyzeChainFromCall(
         }
         UseTraceInfo T;
         T.UseInst = EU.Inst;
+        fillUseTraceContext(T);
         if (Rec) {
           T.Calls.append(Rec->TraceCalls.begin(), Rec->TraceCalls.end());
           T.FuncPath.append(Rec->TraceFuncs.begin(), Rec->TraceFuncs.end());
@@ -9900,9 +10797,17 @@ static ChainOutcome analyzeChainFromCall(
   // 独立跨过程规则：
   // 对每个（虚拟）free 锚点单独执行，不与当前跨函数 use/kill 主体逻辑耦合。
   {
-    AliasXProcIndependentResult XProc =
-        runIndependentAliasXProcRuleForFree(Anchor, PtrVal, Func, Ctx.Pag,
-                                            Ctx.Svfg);
+    AliasXProcIndependentResult XProc;
+    // 中文注释：跨过程分析总开关。关闭时直接跳过 aliasxproc 主体。
+    if (Rule15EnableAliasXProc) {
+      XProc = runIndependentAliasXProcRuleForFree(Anchor, PtrVal, Func, Ctx.Pag,
+                                                  Ctx.Svfg);
+    } else {
+      errs() << "[DPPRule15] aliasxproc.rule.skip"
+             << " reason=disabled-by-flag"
+             << " func=" << (Func ? Func->getName() : StringRef("<null>"))
+             << "\n";
+    }
     errs() << "[DPPRule15] aliasxproc.rule"
            << " func=" << (Func ? Func->getName() : StringRef("<null>"))
            << " anchor=";
@@ -9919,6 +10824,10 @@ static ChainOutcome analyzeChainFromCall(
            << " seeds=" << XProc.ActualOutSeedCount
            << " origins=" << XProc.OriginCount
            << " origin_stores=" << XProc.OriginStoreCount
+           << " abort_const_origin="
+           << (XProc.AbortByConstStartStore ? 1 : 0)
+           << " abort_no_start_store="
+           << (XProc.AbortByNoStartStore ? 1 : 0)
            << " triggered=" << (XProc.Verdict.Triggered ? 1 : 0)
            << " root_free=";
     if (XProc.RootFreeAnchorInst)
@@ -10004,6 +10913,7 @@ static ChainOutcome analyzeChainFromCall(
         T.UseInst = XProc.Verdict.EvidenceInst
                         ? XProc.Verdict.EvidenceInst
                         : static_cast<const Instruction *>(Anchor);
+        fillUseTraceContext(T);
         // 中文注释：先拼后向前缀，再拼前向后缀，保证 free->...->origin->...->use 语义完整。
         for (const CallBase *CB : CurTraceCalls)
           appendCallWithAdjDedup(T.Calls, CB);

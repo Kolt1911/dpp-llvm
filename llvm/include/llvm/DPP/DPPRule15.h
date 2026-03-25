@@ -51,6 +51,13 @@ public:
     };
     struct UseTraceInfo {
       const Instruction *UseInst = nullptr;
+      // 当前 use 对应的分析上下文（use 级别）：
+      // - ContextAnchorInst: 当前层正在分析的（虚拟）free 指令
+      // - ContextDefOriginInst: 当前层定义源点（通常是 store）
+      // - ContextDefOriginMSSAPhiId: 当前层定义源点对应的 MSSAPHI id
+      const Instruction *ContextAnchorInst = nullptr;
+      const Instruction *ContextDefOriginInst = nullptr;
+      int ContextDefOriginMSSAPhiId = -1;
       SmallVector<const CallBase *, 8> Calls;
       SmallVector<const Function *, 8> FuncPath;
       // 跨过程 in/out 关键节点（仅保存 SVFG NodeID，避免保存节点对象或完整路径）。
