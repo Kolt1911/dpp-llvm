@@ -5035,6 +5035,99 @@ static bool collectSingleAliasOriginFromActualOutSeed(
   return false;
 }
 
+static const StoreInst *getStoreInstFromSVFGNode(const SVF::SVFGNode *N) {
+  const auto *Stmt = dyn_cast_or_null<SVF::StmtSVFGNode>(N);
+  return Stmt ? dyn_cast_or_null<StoreInst>(Stmt->getInst()) : nullptr;
+}
+
+static bool isStoreValOpNullLike(const StoreInst *SI) {
+  if (!SI)
+    return false;
+  const Value *SV = stripSlotCasts(SI->getValueOperand());
+  if (!SV)
+    SV = SI->getValueOperand();
+  const auto *C = dyn_cast_or_null<Constant>(SV);
+  return C && C->isNullValue();
+}
+
+// 中文注释：近似“formalparm 入边”判定：
+// 对 store 的 value-op 对应入边锚点，若 load 锚点存在 formalin 入边，则判为 formal-like。
+static bool hasFormalLikeIncomingForStoreValOp(const SVF::SVFGNode *StoreNode) {
+  const auto *SI = getStoreInstFromSVFGNode(StoreNode);
+  if (!SI)
+    return false;
+  const Value *ValOp = stripSlotCasts(SI->getValueOperand());
+  if (!ValOp)
+    ValOp = SI->getValueOperand();
+  if (!ValOp)
+    return false;
+
+  auto hasIncomingFormalinEdgeLocal = [](const SVF::SVFGNode *N) -> bool {
+    if (!N)
+      return false;
+    for (auto IE = N->InEdgeBegin(), IEnd = N->InEdgeEnd(); IE != IEnd; ++IE) {
+      const SVF::SVFGEdge *E = *IE;
+      if (!E || !(E->isIntraVFGEdge() || E->isIndirectVFGEdge() ||
+                  E->isCallVFGEdge() || E->isRetVFGEdge()))
+        continue;
+      if (isa_and_nonnull<SVF::FormalINSVFGNode>(E->getSrcNode()))
+        return true;
+    }
+    return false;
+  };
+
+  for (auto IE = StoreNode->InEdgeBegin(), IEnd = StoreNode->InEdgeEnd();
+       IE != IEnd; ++IE) {
+    const SVF::SVFGEdge *E = *IE;
+    if (!E || !(E->isIntraVFGEdge() || E->isIndirectVFGEdge() ||
+                E->isCallVFGEdge() || E->isRetVFGEdge()))
+      continue;
+    const SVF::SVFGNode *Src = E->getSrcNode();
+    if (!Src)
+      continue;
+    if (!svfgNodeMatchesValue(Src, ValOp))
+      continue;
+    if (isa<SVF::FormalParmVFGNode>(Src) || isa<SVF::FormalINSVFGNode>(Src))
+      return true;
+    const auto *SStmt = dyn_cast_or_null<SVF::StmtSVFGNode>(Src);
+    const Instruction *SIrc = SStmt ? SStmt->getInst() : nullptr;
+    if (isa_and_nonnull<LoadInst>(SIrc) && hasIncomingFormalinEdgeLocal(Src))
+      return true;
+  }
+  return false;
+}
+
+static bool choosePreferredStoreFromList(
+    ArrayRef<SVF::NodeID> StoreIds, SVF::SVFG *Svfg,
+    SVF::NodeID &OutPickedStoreId) {
+  OutPickedStoreId = kInvalidSVFGNodeId;
+  if (!Svfg || StoreIds.empty())
+    return false;
+
+  unsigned BestScore = 0;
+  bool Have = false;
+  for (SVF::NodeID Sid : StoreIds) {
+    if (Sid == kInvalidSVFGNodeId || !Svfg->hasSVFGNode(Sid))
+      continue;
+    const SVF::SVFGNode *SN = Svfg->getSVFGNode(Sid);
+    const StoreInst *SI = getStoreInstFromSVFGNode(SN);
+    if (!SI)
+      continue;
+    const bool FormalLike = hasFormalLikeIncomingForStoreValOp(SN);
+    const bool NonNullValOp = !isStoreValOpNullLike(SI);
+    // 中文注释：优先级：
+    // 1) formal-like；2) 非 null valop；3) 保持首次出现稳定性。
+    const unsigned Score =
+        (FormalLike ? 2u : 0u) + (NonNullValOp ? 1u : 0u);
+    if (!Have || Score > BestScore) {
+      Have = true;
+      BestScore = Score;
+      OutPickedStoreId = Sid;
+    }
+  }
+  return Have;
+}
+
 // 中文注释：当没有 actualout seed 时，从 actualin 直接后向找 origin（store/mssaphi+stores）。
 // 该路径用于“后向链存在，但未形成 out 节点”的场景，避免 aliasxproc 早停。
 static bool collectSingleAliasOriginFromActualInSeed(
@@ -5048,12 +5141,74 @@ static bool collectSingleAliasOriginFromActualInSeed(
   struct WorkItem {
     SVF::NodeID NodeId = kInvalidSVFGNodeId;
     unsigned Depth = 0;
+    const Value *TailVal = nullptr;
   };
   static constexpr unsigned kMaxDepth = 32;
   llvm::SmallVector<WorkItem, 64> WL;
-  DenseSet<SVF::NodeID> Visited;
-  WL.push_back({SeedActualInId, 0});
-  Visited.insert(SeedActualInId);
+  DenseSet<size_t> Visited;
+  WL.push_back({SeedActualInId, 0, nullptr});
+  Visited.insert(hash_combine(SeedActualInId, static_cast<const void *>(nullptr)));
+
+  bool HaveCandidate = false;
+  bool CandidateIsMSSAPhi = false;
+  bool CandidateFormalLike = false;
+  bool CandidateNonNullValOp = false;
+  AliasOrigin CandidateOrigin;
+  SVF::NodeID CandidateStoreId = kInvalidSVFGNodeId;
+
+  auto considerStoreCandidate = [&](SVF::NodeID StoreId, int MSSAPhiId,
+                                    ArrayRef<SVF::NodeID> RelatedStores) {
+    if (StoreId == kInvalidSVFGNodeId || !Svfg->hasSVFGNode(StoreId))
+      return;
+    const SVF::SVFGNode *SN = Svfg->getSVFGNode(StoreId);
+    const StoreInst *SI = getStoreInstFromSVFGNode(SN);
+    if (!SI)
+      return;
+    const bool FormalLike = hasFormalLikeIncomingForStoreValOp(SN);
+    const bool NonNullValOp = !isStoreValOpNullLike(SI);
+    const bool IsMSSA = MSSAPhiId >= 0;
+
+    bool Better = false;
+    if (!HaveCandidate)
+      Better = true;
+    else if (IsMSSA && !CandidateIsMSSAPhi)
+      Better = true;
+    else if (FormalLike && !CandidateFormalLike)
+      Better = true;
+    else if (FormalLike == CandidateFormalLike &&
+             NonNullValOp && !CandidateNonNullValOp)
+      Better = true;
+
+    if (!Better)
+      return;
+
+    HaveCandidate = true;
+    CandidateIsMSSAPhi = IsMSSA;
+    CandidateFormalLike = FormalLike;
+    CandidateNonNullValOp = NonNullValOp;
+    CandidateStoreId = StoreId;
+    CandidateOrigin = AliasOrigin{};
+    if (IsMSSA) {
+      CandidateOrigin.Kind = AliasOriginKind::MSSAPhiWithStores;
+      CandidateOrigin.OriginNodeId = static_cast<SVF::NodeID>(MSSAPhiId);
+      CandidateOrigin.MSSAPhiId = MSSAPhiId;
+      CandidateOrigin.RelatedStoreNodeIds.append(RelatedStores.begin(),
+                                                 RelatedStores.end());
+      // 中文注释：把优先选出的 store 置于首位，便于后续统一读取。
+      auto It =
+          llvm::find(CandidateOrigin.RelatedStoreNodeIds, CandidateStoreId);
+      if (It != CandidateOrigin.RelatedStoreNodeIds.end() &&
+          It != CandidateOrigin.RelatedStoreNodeIds.begin()) {
+        CandidateOrigin.RelatedStoreNodeIds.erase(It);
+        CandidateOrigin.RelatedStoreNodeIds.insert(
+            CandidateOrigin.RelatedStoreNodeIds.begin(), CandidateStoreId);
+      }
+    } else {
+      CandidateOrigin.Kind = AliasOriginKind::Store;
+      CandidateOrigin.OriginNodeId = StoreId;
+      CandidateOrigin.MSSAPhiId = -1;
+    }
+  };
 
   size_t Head = 0;
   while (Head < WL.size()) {
@@ -5064,28 +5219,65 @@ static bool collectSingleAliasOriginFromActualInSeed(
     if (!Cur)
       continue;
 
-    if ((isa<SVF::IntraMSSAPHISVFGNode>(Cur) ||
-         isa<SVF::InterMSSAPHISVFGNode>(Cur)) &&
-        OutMSSAPhiNodeIds)
-      appendNodeIdUnique(*OutMSSAPhiNodeIds, It.NodeId);
-
-    if (const auto *Stmt = dyn_cast<SVF::StmtSVFGNode>(Cur)) {
-      if (isa<StoreInst>(Stmt->getInst())) {
-        OutOrigin.OriginNodeId = It.NodeId;
-        OutOrigin.Kind = AliasOriginKind::Store;
-        return true;
-      }
-    }
     if (isa<SVF::IntraMSSAPHISVFGNode>(Cur) ||
         isa<SVF::InterMSSAPHISVFGNode>(Cur)) {
+      if (OutMSSAPhiNodeIds)
+        appendNodeIdUnique(*OutMSSAPhiNodeIds, It.NodeId);
       llvm::SmallVector<SVF::NodeID, 8> Stores;
       collectStoresBehindMSSAPhi(It.NodeId, Svfg, Stores);
       if (!Stores.empty()) {
-        OutOrigin.OriginNodeId = It.NodeId;
-        OutOrigin.Kind = AliasOriginKind::MSSAPhiWithStores;
-        OutOrigin.MSSAPhiId = static_cast<int>(It.NodeId);
-        OutOrigin.RelatedStoreNodeIds.append(Stores.begin(), Stores.end());
-        return true;
+        SVF::NodeID PickedStoreId = kInvalidSVFGNodeId;
+        if (choosePreferredStoreFromList(Stores, Svfg, PickedStoreId))
+          considerStoreCandidate(PickedStoreId, static_cast<int>(It.NodeId),
+                                Stores);
+        else
+          considerStoreCandidate(Stores.front(), static_cast<int>(It.NodeId),
+                                Stores);
+        // 中文注释：mssaphi+store 组合下，继续沿选中 store 的 valop 入边后向。
+        if (CandidateStoreId != kInvalidSVFGNodeId) {
+          const size_t K = hash_combine(CandidateStoreId, It.Depth + 1,
+                                        static_cast<const void *>(It.TailVal));
+          if (Visited.insert(K).second)
+            WL.push_back({CandidateStoreId, It.Depth + 1, It.TailVal});
+        }
+      }
+      continue;
+    }
+
+    if (const auto *Stmt = dyn_cast<SVF::StmtSVFGNode>(Cur)) {
+      if (Stmt->getNodeKind() == SVF::VFGNode::Addr) {
+        if (HaveCandidate) {
+          OutOrigin = CandidateOrigin;
+          return true;
+        }
+      }
+      if (const auto *SI = dyn_cast_or_null<StoreInst>(Stmt->getInst())) {
+        considerStoreCandidate(It.NodeId, -1, {});
+        const Value *TailVal = It.TailVal ? It.TailVal : stripSlotCasts(SI->getValueOperand());
+        if (!TailVal)
+          TailVal = SI->getValueOperand();
+        bool EnqueuedValLane = false;
+        for (auto IE = Cur->InEdgeBegin(), IEnd = Cur->InEdgeEnd(); IE != IEnd;
+             ++IE) {
+          const SVF::SVFGEdge *E = *IE;
+          if (!E || !(E->isIntraVFGEdge() || E->isIndirectVFGEdge() ||
+                      E->isCallVFGEdge() || E->isRetVFGEdge()))
+            continue;
+          const SVF::SVFGNode *Src = E->getSrcNode();
+          if (!Src)
+            continue;
+          if (TailVal && !svfgNodeMatchesValue(Src, TailVal))
+            continue;
+          const size_t K = hash_combine(Src->getId(), It.Depth + 1,
+                                        static_cast<const void *>(TailVal));
+          if (!Visited.insert(K).second)
+            continue;
+          WL.push_back({Src->getId(), It.Depth + 1, TailVal});
+          EnqueuedValLane = true;
+        }
+        // 中文注释：优先按 valop 槽位后向；若无可走入边，再退回通用后向扩展。
+        if (EnqueuedValLane)
+          continue;
       }
     }
 
@@ -5101,10 +5293,16 @@ static bool collectSingleAliasOriginFromActualInSeed(
       if (!(isAliasXProcCoreNode(Src) || isAliasBridgeStmtNode(Src)))
         continue;
       const SVF::NodeID Sid = Src->getId();
-      if (!Visited.insert(Sid).second)
+      const size_t K =
+          hash_combine(Sid, It.Depth + 1, static_cast<const void *>(It.TailVal));
+      if (!Visited.insert(K).second)
         continue;
-      WL.push_back({Sid, It.Depth + 1});
+      WL.push_back({Sid, It.Depth + 1, It.TailVal});
     }
+  }
+  if (HaveCandidate) {
+    OutOrigin = CandidateOrigin;
+    return true;
   }
   return false;
 }
@@ -7657,6 +7855,8 @@ struct AliasXProcIndependentResult {
   unsigned SeedActualInCount = 0;
   unsigned ActualInCount = 0;
   unsigned ActualOutSeedCount = 0;
+  unsigned ActualInOnlyOriginCount = 0;
+  bool ActualInOnlyTriggered = false;
   unsigned OriginCount = 0;
   unsigned OriginStoreCount = 0;
   bool AbortByConstStartStore = false;
@@ -8157,6 +8357,106 @@ static bool evaluateForwardUseKillFromOriginTarget(
   return false;
 }
 
+// 中文注释：把“actualin + actualout-seed -> origin -> 风险判定”抽成公共入口。
+// R1/R2 启动条件互不影响，但可复用同一判定接口并把结果合并到统一 Verdict。
+static bool evaluateAliasRiskFromActualInAndActualOutSeeds(
+    ArrayRef<AliasActualInCtx> ActualInCtx, ArrayRef<SVF::NodeID> ActualOutSeeds,
+    const Function *FallbackFunc, SVF::SVFG *Svfg,
+    const Instruction *RootFreeAnchorInst, const Instruction *RootNearestLoadInst,
+    bool EnableForwardInOutRisk, AliasXProcRiskVerdict &InOutVerdict,
+    bool &OutAnyStartStore, unsigned &OutOriginCount, unsigned &OutOriginStoreCount,
+    bool &OutAbortByConstStartStore, unsigned *OutActualInOnlyOriginCount = nullptr,
+    bool *OutActualInOnlyTriggered = nullptr) {
+  OutAnyStartStore = false;
+  OutOriginCount = 0;
+  OutOriginStoreCount = 0;
+  OutAbortByConstStartStore = false;
+  if (OutActualInOnlyOriginCount)
+    *OutActualInOnlyOriginCount = 0;
+  if (OutActualInOnlyTriggered)
+    *OutActualInOnlyTriggered = false;
+  if (!Svfg || ActualInCtx.empty())
+    return false;
+
+  llvm::SmallVector<AliasActualInCtx, 16> ExpectedForwardChain;
+  buildExpectedForwardChainFromBackwardActualIn(ActualInCtx, ExpectedForwardChain);
+
+  AliasXProcRiskVerdict LocalVerdict;
+  bool AnyTriggered = false;
+  // 中文注释：入口1（保持原语义）——actualout seed 非空时，走 actualout -> origin。
+  if (!ActualOutSeeds.empty()) {
+    for (SVF::NodeID SeedId : ActualOutSeeds) {
+      AliasOrigin Origin;
+      if (!collectSingleAliasOriginFromActualOutSeed(SeedId, Svfg, Origin, nullptr,
+                                                     nullptr))
+        continue;
+      OutAnyStartStore = true;
+      ++OutOriginCount;
+      if (Origin.Kind == AliasOriginKind::Store)
+        ++OutOriginStoreCount;
+      else
+        OutOriginStoreCount += Origin.RelatedStoreNodeIds.size();
+
+      bool AbortByConstOrigin = false;
+      if (evaluateAliasXProcRiskFromOrigin(
+              Origin, FallbackFunc, Svfg, ExpectedForwardChain, RootFreeAnchorInst,
+              RootNearestLoadInst, false, EnableForwardInOutRisk, LocalVerdict,
+              &AbortByConstOrigin))
+        AnyTriggered = true;
+      if (AbortByConstOrigin)
+        OutAbortByConstStartStore = true;
+    }
+  } else {
+    // 中文注释：入口2（新增）——actualout 为空时，走 actualin-only -> 定义源点x。
+    DenseSet<size_t> SeenAinOriginKeys;
+    auto buildOriginKey = [](const AliasOrigin &O) -> size_t {
+      size_t K = hash_combine(static_cast<int>(O.Kind), O.OriginNodeId,
+                              static_cast<int64_t>(O.MSSAPhiId));
+      for (SVF::NodeID Sid : O.RelatedStoreNodeIds)
+        K = hash_combine(K, Sid);
+      return K;
+    };
+    for (const AliasActualInCtx &Ctx : ActualInCtx) {
+      if (Ctx.ActualInId == kInvalidSVFGNodeId || !Svfg->hasSVFGNode(Ctx.ActualInId))
+        continue;
+      AliasOrigin Origin;
+      if (!collectSingleAliasOriginFromActualInSeed(Ctx.ActualInId, Svfg, Origin,
+                                                    nullptr))
+        continue;
+      const size_t K = buildOriginKey(Origin);
+      if (!SeenAinOriginKeys.insert(K).second)
+        continue;
+
+      OutAnyStartStore = true;
+      ++OutOriginCount;
+      if (OutActualInOnlyOriginCount)
+        ++(*OutActualInOnlyOriginCount);
+      if (Origin.Kind == AliasOriginKind::Store)
+        ++OutOriginStoreCount;
+      else
+        OutOriginStoreCount += Origin.RelatedStoreNodeIds.size();
+
+      const Function *CurFunc = Ctx.Func ? Ctx.Func : FallbackFunc;
+      bool AbortByConstOrigin = false;
+      const bool ThisTriggered = evaluateAliasXProcRiskFromOrigin(
+          Origin, CurFunc, Svfg, ExpectedForwardChain, RootFreeAnchorInst,
+          RootNearestLoadInst, false, EnableForwardInOutRisk, LocalVerdict,
+          &AbortByConstOrigin);
+      if (ThisTriggered) {
+        AnyTriggered = true;
+        if (OutActualInOnlyTriggered)
+          *OutActualInOnlyTriggered = true;
+      }
+      if (AbortByConstOrigin)
+        OutAbortByConstStartStore = true;
+    }
+  }
+  if (LocalVerdict.Triggered)
+    AnyTriggered = true;
+  mergeAliasXProcRiskVerdict(LocalVerdict, InOutVerdict);
+  return AnyTriggered;
+}
+
 // 独立跨过程规则：仅围绕（虚拟）free 的 actualparm 启动，不依赖当前 use/kill 裁决。
 static AliasXProcIndependentResult runIndependentAliasXProcRuleForFree(
     const CallBase *Anchor, const Value *PtrVal, const Function *Func,
@@ -8216,37 +8516,24 @@ static AliasXProcIndependentResult runIndependentAliasXProcRuleForFree(
                                                 ActualOutSeeds);
       R.ActualInCount = static_cast<unsigned>(ActualInCtx.size());
       R.ActualOutSeedCount = static_cast<unsigned>(ActualOutSeeds.size());
-
-      // 中文注释：R1 仅使用后向链路，R3/R4 不依赖这里的链。
-      llvm::SmallVector<AliasActualInCtx, 16> ExpectedForwardChain;
-      buildExpectedForwardChainFromBackwardActualIn(ActualInCtx,
-                                                    ExpectedForwardChain);
-
-      AliasXProcRiskVerdict R1Verdict;
-      for (SVF::NodeID SeedId : ActualOutSeeds) {
-        AliasOrigin Origin;
-        if (!collectSingleAliasOriginFromActualOutSeed(SeedId, Svfg, Origin,
-                                                       nullptr, nullptr))
-          continue;
-        AnyStartStoreOverall = true;
-        ++R.OriginCount;
-        if (Origin.Kind == AliasOriginKind::Store)
-          ++R.OriginStoreCount;
-        else
-          R.OriginStoreCount += Origin.RelatedStoreNodeIds.size();
-
-        bool AbortByConstOrigin = false;
-        if (evaluateAliasXProcRiskFromOrigin(
-                Origin, Func, Svfg, ExpectedForwardChain, R.RootFreeAnchorInst,
-                R.RootNearestLoadInst, false, false, R1Verdict,
-                &AbortByConstOrigin))
-          R.R1Triggered = true;
-        if (AbortByConstOrigin)
-          R.AbortByConstStartStore = true;
-      }
-      if (R1Verdict.Triggered)
+      bool R1AnyStartStore = false;
+      unsigned R1OriginCount = 0;
+      unsigned R1OriginStoreCount = 0;
+      unsigned R1AinOnlyOriginCount = 0;
+      bool R1AinOnlyTriggered = false;
+      bool R1AbortByConstStartStore = false;
+      if (evaluateAliasRiskFromActualInAndActualOutSeeds(
+              ActualInCtx, ActualOutSeeds, Func, Svfg, R.RootFreeAnchorInst,
+              R.RootNearestLoadInst, false, R.Verdict, R1AnyStartStore,
+              R1OriginCount, R1OriginStoreCount, R1AbortByConstStartStore,
+              &R1AinOnlyOriginCount, &R1AinOnlyTriggered))
         R.R1Triggered = true;
-      mergeAliasXProcRiskVerdict(R1Verdict, R.Verdict);
+      AnyStartStoreOverall |= R1AnyStartStore;
+      R.ActualInOnlyOriginCount += R1AinOnlyOriginCount;
+      R.ActualInOnlyTriggered |= R1AinOnlyTriggered;
+      R.OriginCount += R1OriginCount;
+      R.OriginStoreCount += R1OriginStoreCount;
+      R.AbortByConstStartStore |= R1AbortByConstStartStore;
     }
   }
 
@@ -8261,7 +8548,24 @@ static AliasXProcIndependentResult runIndependentAliasXProcRuleForFree(
       if (augmentBackwardActualInByOriginR2(Origin, Svfg, R2Ctx, R2AOutSeeds))
         AnyR2Hit = true;
     }
-    R.R2Triggered = AnyR2Hit;
+    bool R2AnyStartStore = false;
+    unsigned R2OriginCount = 0;
+    unsigned R2OriginStoreCount = 0;
+    unsigned R2AinOnlyOriginCount = 0;
+    bool R2AinOnlyTriggered = false;
+    bool R2AbortByConstStartStore = false;
+    const bool R2RiskTriggered = evaluateAliasRiskFromActualInAndActualOutSeeds(
+        R2Ctx, R2AOutSeeds, Func, Svfg, R.RootFreeAnchorInst,
+        R.RootNearestLoadInst, false, R.Verdict, R2AnyStartStore, R2OriginCount,
+        R2OriginStoreCount, R2AbortByConstStartStore,
+        &R2AinOnlyOriginCount, &R2AinOnlyTriggered);
+    R.R2Triggered = AnyR2Hit || R2RiskTriggered;
+    AnyStartStoreOverall |= R2AnyStartStore;
+    R.ActualInOnlyOriginCount += R2AinOnlyOriginCount;
+    R.ActualInOnlyTriggered |= R2AinOnlyTriggered;
+    R.OriginCount += R2OriginCount;
+    R.OriginStoreCount += R2OriginStoreCount;
+    R.AbortByConstStartStore |= R2AbortByConstStartStore;
   }
 
   // --------------------------- R3 / R4（独立） ---------------------------
@@ -11585,6 +11889,8 @@ static ChainOutcome analyzeChainFromCall(
            << " seed_actualins=" << XProc.SeedActualInCount
            << " ctxs=" << XProc.ActualInCount
            << " seeds=" << XProc.ActualOutSeedCount
+           << " ain_only_origins=" << XProc.ActualInOnlyOriginCount
+           << " ain_only_triggered=" << (XProc.ActualInOnlyTriggered ? 1 : 0)
            << " origins=" << XProc.OriginCount
            << " origin_stores=" << XProc.OriginStoreCount
            << " abort_const_origin="
