@@ -50,7 +50,12 @@ public:
       SmallVector<const CallBase *, 8> Calls;
     };
     struct UseTraceInfo {
+      enum class SinkKind : uint8_t {
+        Use,
+        Free
+      };
       const Instruction *UseInst = nullptr;
+      SinkKind Kind = SinkKind::Use;
       // 当前 use 对应的分析上下文（use 级别）：
       // - ContextAnchorInst: 当前层正在分析的（虚拟）free 指令
       // - ContextDefOriginInst: 当前层定义源点（通常是 store）
@@ -85,7 +90,10 @@ public:
     bool IsSafe = false;
     unsigned Ordinal = 0;
     SmallVector<CrossCallsiteInfo, 8> CrossCalls;
+    // 中文注释：Anchor 专用调用链（用于 anchor top-point 与 anchor step 映射）。
     SmallVector<CallChainInfo, 4> RiskChains;
+    // 中文注释：Use/Free sink 专用调用链（用于 risk.chain 打印与 use step 映射）。
+    SmallVector<CallChainInfo, 8> UseChains;
     SmallVector<UseTraceInfo, 16> UseTraces;
     SmallVector<const CallBase *, 8> ValueFlowBackwardCalls;
     SmallVector<const CallBase *, 8> ValueFlowForwardCalls;

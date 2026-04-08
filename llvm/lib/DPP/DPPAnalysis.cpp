@@ -814,6 +814,56 @@ DPPAnalysis::Result DPPAnalysis::run(Module &M, AnalysisManager<Module> &AM) {
           }
           S += "\n";
         };
+        auto appendPathFuncAdj =
+            [&](llvm::SmallVector<const Function *, 8> &Path,
+                const Function *F) {
+              if (!F)
+                return;
+              if (!Path.empty() && Path.back() == F)
+                return;
+              Path.push_back(F);
+            };
+        auto buildAnchorPathFromInfo =
+            [&](const decltype(Rule15Result.DeallocCalls)::value_type &Info,
+                const Instruction *AnchorI) {
+              llvm::SmallVector<const Function *, 8> Path;
+              for (const CallBase *CB : Info.ValueFlowBackwardCalls) {
+                if (!CB)
+                  continue;
+                appendPathFuncAdj(Path, CB->getFunction());
+                appendPathFuncAdj(Path, CB->getCalledFunction());
+              }
+              if (Path.empty()) {
+                for (const Function *F : Info.ValueFlowBackwardFuncs)
+                  appendPathFuncAdj(Path, F);
+              }
+              if (Path.empty() && AnchorI && AnchorI->getFunction())
+                appendPathFuncAdj(Path, AnchorI->getFunction());
+              return Path;
+            };
+        auto appendFuncPathLine =
+            [&](std::string &S, StringRef Prefix,
+                const llvm::SmallVector<const Function *, 8> &Path) {
+              S += "  ";
+              S += Prefix.str();
+              S += "=";
+              if (Path.empty()) {
+                S += "<unknown>\n";
+                return;
+              }
+              bool First = true;
+              for (const Function *F : Path) {
+                if (!F)
+                  continue;
+                if (!First)
+                  S += "->";
+                S += F->getName().str();
+                First = false;
+              }
+              if (First)
+                S += "<unknown>";
+              S += "\n";
+            };
         string dppLog = "";
         for (const auto &Info : Rule15Result.DeallocCalls) {
           const Instruction *I = Info.Call;
@@ -849,10 +899,12 @@ DPPAnalysis::Result DPPAnalysis::run(Module &M, AnalysisManager<Module> &AM) {
           RSO.flush();
           dppLog += "  " + InstStr + "\n";
           appendInstDetail(dppLog, "anchor", I);
+          llvm::SmallVector<const Function *, 8> AnchorPathGlobal =
+              buildAnchorPathFromInfo(Info, I);
 
-          if (!Info.DefOriginValues.empty()) {
-            dppLog += "  deforigin.count=" +
-                      std::to_string(Info.DefOriginValues.size()) + "\n";
+	          if (!Info.DefOriginValues.empty()) {
+	            dppLog += "  deforigin.count=" +
+	                      std::to_string(Info.DefOriginValues.size()) + "\n";
             for (size_t DI = 0; DI < Info.DefOriginValues.size(); ++DI) {
               const Value *DV = Info.DefOriginValues[DI];
               dppLog += "  deforigin[" + std::to_string(DI) + "].value=";
@@ -927,6 +979,31 @@ DPPAnalysis::Result DPPAnalysis::run(Module &M, AnalysisManager<Module> &AM) {
               appendInstDetail(
                   dppLog, ("use.anchor[" + std::to_string(UI) + "]").c_str(),
                   UT.ContextAnchorInst);
+              llvm::SmallVector<const Function *, 8> UseAnchorPath;
+              if (UT.ContextAnchorInst && !UT.Calls.empty()) {
+                const Function *AnchorFunc = UT.ContextAnchorInst->getFunction();
+                bool HitAnchor = false;
+                for (const CallBase *CB : UT.Calls) {
+                  if (!CB)
+                    continue;
+                  appendPathFuncAdj(UseAnchorPath, CB->getFunction());
+                  const Function *Callee = CB->getCalledFunction();
+                  appendPathFuncAdj(UseAnchorPath, Callee);
+                  if (AnchorFunc && Callee == AnchorFunc) {
+                    HitAnchor = true;
+                    break;
+                  }
+                }
+                if (!HitAnchor)
+                  UseAnchorPath.clear();
+              }
+              if (UseAnchorPath.empty())
+                UseAnchorPath = AnchorPathGlobal;
+              if (UseAnchorPath.empty() && UT.ContextAnchorInst)
+                appendPathFuncAdj(UseAnchorPath, UT.ContextAnchorInst->getFunction());
+              appendFuncPathLine(
+                  dppLog, ("use.anchor.path[" + std::to_string(UI) + "]").c_str(),
+                  UseAnchorPath);
               dppLog += "  use.deforigin[" + std::to_string(UI) + "].mssaphi=" +
                         std::to_string(UT.ContextDefOriginMSSAPhiId) + "\n";
               appendInstDetail(
@@ -961,14 +1038,16 @@ DPPAnalysis::Result DPPAnalysis::run(Module &M, AnalysisManager<Module> &AM) {
             }
           }
 
-          if (!Info.IsSafe && !Info.RiskChains.empty()) {
+          // 中文注释：risk.chain 日志优先展示 use/free sink 链；
+          // 若缺失则回退到 anchor 链，保证兼容旧数据结构。
+          if (!Info.IsSafe) {
+            auto appendRiskChains = [&](const auto &Chains) {
             unsigned ChainIdx = 0;
-            for (const auto &ChainInfo : Info.RiskChains) {
+            for (const auto &ChainInfo : Chains) {
               dppLog += "  risk.chain[" + std::to_string(ChainIdx) + "]: ";
               bool First = true;
-              for (auto It = ChainInfo.Calls.rbegin();
-                   It != ChainInfo.Calls.rend(); ++It) {
-                const CallBase *CB = *It;
+              // 中文注释：调用链按“最外层 -> 最内层”输出，与 map/插桩顺序保持一致。
+              for (const CallBase *CB : ChainInfo.Calls) {
                 if (!CB)
                   continue;
                 StringRef Caller =
@@ -987,9 +1066,7 @@ DPPAnalysis::Result DPPAnalysis::run(Module &M, AnalysisManager<Module> &AM) {
 
               dppLog += "  risk.callsites[" + std::to_string(ChainIdx) + "]: ";
               bool FirstSite = true;
-              for (auto It = ChainInfo.Calls.rbegin();
-                   It != ChainInfo.Calls.rend(); ++It) {
-                const CallBase *CB = *It;
+              for (const CallBase *CB : ChainInfo.Calls) {
                 if (!CB)
                   continue;
                 if (!FirstSite)
@@ -1010,7 +1087,7 @@ DPPAnalysis::Result DPPAnalysis::run(Module &M, AnalysisManager<Module> &AM) {
               dppLog += "\n";
 
               if (!ChainInfo.Calls.empty()) {
-                const CallBase *Outer = ChainInfo.Calls.back();
+                const CallBase *Outer = ChainInfo.Calls.front();
                 DebugLoc ODL = Outer ? Outer->getDebugLoc() : DebugLoc();
                 dppLog += "  risk.outer[" + std::to_string(ChainIdx) + "]: ";
                 if (Outer && Outer->getFunction())
@@ -1028,6 +1105,11 @@ DPPAnalysis::Result DPPAnalysis::run(Module &M, AnalysisManager<Module> &AM) {
               }
               ++ChainIdx;
             }
+            };
+            if (!Info.UseChains.empty())
+              appendRiskChains(Info.UseChains);
+            else if (!Info.RiskChains.empty())
+              appendRiskChains(Info.RiskChains);
           }
         }
 

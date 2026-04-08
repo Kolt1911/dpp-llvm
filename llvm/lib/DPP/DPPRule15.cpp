@@ -3,6 +3,7 @@
 //
 
 #include "llvm/DPP/DPPRule15.h"
+#include "llvm/DPP/DPPTraceInstr.h"
 #include "llvm/DPP/DPPUtils.h"
 #include "llvm/DPP/SVFInitPass.h"
 #include "llvm/ADT/DenseMap.h"
@@ -35,7 +36,9 @@
 #include <chrono>
 #include <functional>
 #include <limits>
+#include <map>
 #include <memory>
+#include <tuple>
 
 using namespace llvm;
 using namespace llvm::DPP;
@@ -4606,6 +4609,66 @@ static void appendCallUnique(llvm::SmallVectorImpl<const CallBase *> &Out,
   Out.push_back(CB);
 }
 
+static const Function *resolveDirectCalleeFromCallsite(const CallBase *CB) {
+  if (!CB)
+    return nullptr;
+  if (const Function *CF = CB->getCalledFunction())
+    return CF;
+  const Value *CV = CB->getCalledOperand();
+  if (!CV)
+    return nullptr;
+  CV = CV->stripPointerCasts();
+  return dyn_cast<Function>(CV);
+}
+
+// 中文注释：统一归一化 callsite 顺序，目标序为“最外层 -> 最内层”。
+// 若输入顺序不确定（例如值流遍历逆序），通过相邻 caller/callee 连通性评分
+// 选择正序或反序；评分打平时用 sink 所在函数做尾部贴合决策。
+static llvm::SmallVector<const CallBase *, 16>
+normalizeTraceCallsiteOrder(ArrayRef<const CallBase *> InCalls,
+                            const Instruction *SinkInst) {
+  llvm::SmallVector<const CallBase *, 16> Seq;
+  Seq.reserve(InCalls.size());
+  for (const CallBase *CB : InCalls) {
+    if (CB)
+      Seq.push_back(CB);
+  }
+  if (Seq.size() <= 1)
+    return Seq;
+
+  auto scoreAdjConnectivity = [&](ArrayRef<const CallBase *> S) -> int {
+    int Score = 0;
+    for (size_t I = 0; I + 1 < S.size(); ++I) {
+      const CallBase *Cur = S[I];
+      const CallBase *Next = S[I + 1];
+      const Function *CurCallee = resolveDirectCalleeFromCallsite(Cur);
+      const Function *NextCaller = Next ? Next->getFunction() : nullptr;
+      if (CurCallee && NextCaller && CurCallee == NextCaller)
+        ++Score;
+    }
+    return Score;
+  };
+
+  llvm::SmallVector<const CallBase *, 16> Rev(Seq.rbegin(), Seq.rend());
+  const int ForwardScore = scoreAdjConnectivity(Seq);
+  const int ReverseScore = scoreAdjConnectivity(Rev);
+  if (ReverseScore > ForwardScore)
+    return Rev;
+
+  if (ReverseScore == ForwardScore && SinkInst) {
+    const Function *SinkF = SinkInst->getFunction();
+    const Function *ForwardTail =
+        resolveDirectCalleeFromCallsite(Seq.empty() ? nullptr : Seq.back());
+    const Function *ReverseTail =
+        resolveDirectCalleeFromCallsite(Rev.empty() ? nullptr : Rev.back());
+    const bool ForwardHit = (SinkF && ForwardTail == SinkF);
+    const bool ReverseHit = (SinkF && ReverseTail == SinkF);
+    if (ReverseHit && !ForwardHit)
+      return Rev;
+  }
+  return Seq;
+}
+
 // 统一追加并去重 NodeID，满足“只保存节点 ID”约束。
 static void appendNodeIdUnique(llvm::SmallVectorImpl<SVF::NodeID> &Out,
                                SVF::NodeID Id) {
@@ -7173,6 +7236,10 @@ static void collectAliasReachableCallChainsFromActualOutSeed(
         if (CSFunc &&
             (Chain.FuncPath.empty() || Chain.FuncPath.back() != CSFunc))
           Chain.FuncPath.push_back(CSFunc);
+        const Function *CalleeF = resolveDirectCalleeFromCallsite(CB);
+        if (CalleeF &&
+            (Chain.FuncPath.empty() || Chain.FuncPath.back() != CalleeF))
+          Chain.FuncPath.push_back(CalleeF);
       }
     }
     appendAliasXProcCallChainUnique(OutChains, Chain);
@@ -8117,6 +8184,243 @@ static const StoreInst *findFirstStoreFromLoadForward(
   return nullptr;
 }
 
+static unsigned getPtrOpStarDepth(const Value *V) {
+  const Type *Ty = V ? V->getType() : nullptr;
+  unsigned D = 0;
+  while (Ty && Ty->isPointerTy()) {
+    ++D;
+    Ty = Ty->getPointerElementType();
+  }
+  return D;
+}
+
+static bool isDerivedFromTrackedPtr(const Value *V, const Value *Tracked,
+                                    unsigned Depth = 0) {
+  if (!V || !Tracked || Depth > 12)
+    return false;
+  const Value *SV = stripSlotCasts(V);
+  const Value *ST = stripSlotCasts(Tracked);
+  if (!SV)
+    SV = V;
+  if (!ST)
+    ST = Tracked;
+  if (sameValueOrCasts(SV, ST))
+    return true;
+  if (const auto *G = dyn_cast<GEPOperator>(SV))
+    return isDerivedFromTrackedPtr(G->getPointerOperand(), ST, Depth + 1);
+  if (const auto *CI = dyn_cast<CastInst>(SV))
+    return isDerivedFromTrackedPtr(CI->getOperand(0), ST, Depth + 1);
+  if (const auto *CE = dyn_cast<ConstantExpr>(SV)) {
+    if (CE->isCast() || CE->getOpcode() == Instruction::GetElementPtr)
+      return isDerivedFromTrackedPtr(CE->getOperand(0), ST, Depth + 1);
+  }
+  return false;
+}
+
+struct AliasR34RefinedUseHit {
+  bool Hit = false;
+  const Instruction *EvidenceInst = nullptr;
+  const char *HitKind = "none";
+  bool SuppressCallChain = false;
+  llvm::SmallVector<const Function *, 8> TraceFuncs;
+  llvm::SmallVector<const CallBase *, 8> TraceCalls;
+};
+
+// 中文注释：R3/R4 的 load 后细化遍历（不走 in/out）。
+// 语义：
+// 1) 从 load 的出边继续前向；
+// 2) 每条分支遇到首个一级 load/store/gep 或无出边 actualparm 即记为 use；
+// 3) 记录后继续分析 load 的其它分支；
+// 4) 分支预算上限 8。
+static unsigned collectR34RefinedUsesFromLoadForward(
+    SVF::NodeID StartLoadNodeId, const LoadInst *StartLoadInst, SVF::SVFG *Svfg,
+    llvm::SmallVectorImpl<AliasR34RefinedUseHit> &OutHits,
+    SVF::NodeID SkipFirstNodeId = kInvalidSVFGNodeId) {
+  OutHits.clear();
+  if (!Svfg || StartLoadNodeId == kInvalidSVFGNodeId || !StartLoadInst ||
+      !Svfg->hasSVFGNode(StartLoadNodeId))
+    return 0;
+
+  const Value *TrackedPtr = stripSlotCasts(StartLoadInst);
+  if (!TrackedPtr)
+    TrackedPtr = StartLoadInst;
+
+  auto isInOutNode = [](const SVF::SVFGNode *N) -> bool {
+    return N && (isa<SVF::FormalINSVFGNode>(N) || isa<SVF::ActualINSVFGNode>(N) ||
+                 isa<SVF::FormalOUTSVFGNode>(N) ||
+                 isa<SVF::ActualOUTSVFGNode>(N));
+  };
+  auto isFirstLevelLoadUse = [&](const LoadInst *LI) -> bool {
+    if (!LI)
+      return false;
+    const Value *PtrOp = stripSlotCasts(LI->getPointerOperand());
+    if (!PtrOp)
+      PtrOp = LI->getPointerOperand();
+    if (!PtrOp || !isDerivedFromTrackedPtr(PtrOp, TrackedPtr))
+      return false;
+    return getPtrOpStarDepth(PtrOp) == 1;
+  };
+  auto isFirstLevelStoreUse = [&](const StoreInst *SI) -> bool {
+    if (!SI)
+      return false;
+    const Value *PtrOp = stripSlotCasts(SI->getPointerOperand());
+    if (!PtrOp)
+      PtrOp = SI->getPointerOperand();
+    if (!PtrOp || !isDerivedFromTrackedPtr(PtrOp, TrackedPtr))
+      return false;
+    return getPtrOpStarDepth(PtrOp) == 1;
+  };
+  auto isFirstLevelGepUse = [&](const GetElementPtrInst *GI) -> bool {
+    if (!GI)
+      return false;
+    const Value *PtrOp = stripSlotCasts(GI->getPointerOperand());
+    if (!PtrOp)
+      PtrOp = GI->getPointerOperand();
+    if (!PtrOp || !isDerivedFromTrackedPtr(PtrOp, TrackedPtr))
+      return false;
+    return getPtrOpStarDepth(GI) == 1;
+  };
+
+  struct WorkItem {
+    SVF::NodeID NodeId = kInvalidSVFGNodeId;
+    unsigned Depth = 0;
+    llvm::SmallVector<const Function *, 8> TraceFuncs;
+    llvm::SmallVector<const CallBase *, 8> TraceCalls;
+  };
+  static constexpr unsigned kMaxDepth = 64;
+  static constexpr unsigned kPathBudget = 8;
+  static constexpr unsigned kMaxStates = 2048;
+  llvm::SmallVector<WorkItem, 128> WL;
+  DenseSet<size_t> Visited;
+
+  const SVF::SVFGNode *StartNode = Svfg->getSVFGNode(StartLoadNodeId);
+  if (!StartNode)
+    return 0;
+  for (auto OE = StartNode->OutEdgeBegin(), OEnd = StartNode->OutEdgeEnd();
+       OE != OEnd; ++OE) {
+    const SVF::SVFGEdge *E = *OE;
+    if (!E || !(E->isIntraVFGEdge() || E->isIndirectVFGEdge() ||
+                E->isCallVFGEdge() || E->isRetVFGEdge()))
+      continue;
+    const SVF::SVFGNode *Dst = E->getDstNode();
+    if (!Dst || isInOutNode(Dst))
+      continue;
+    const SVF::NodeID Did = Dst->getId();
+    if (Did == kInvalidSVFGNodeId)
+      continue;
+    const size_t K = hash_combine(static_cast<uint64_t>(Did), 1u);
+    if (!Visited.insert(K).second)
+      continue;
+    WL.push_back({Did, 1, {}, {}});
+  }
+
+  size_t Head = 0;
+  unsigned Expanded = 0;
+  while (Head < WL.size() && OutHits.size() < kPathBudget && Expanded < kMaxStates) {
+    WorkItem It = std::move(WL[Head++]);
+    ++Expanded;
+    if (It.NodeId == kInvalidSVFGNodeId || It.Depth > kMaxDepth)
+      continue;
+    const SVF::SVFGNode *Cur = Svfg->getSVFGNode(It.NodeId);
+    if (!Cur)
+      continue;
+
+    if (const auto *AP = dyn_cast<SVF::ActualParmVFGNode>(Cur)) {
+      const Instruction *CallI = getCallInstFromCallSite(AP->getCallSite());
+      const auto *CB = dyn_cast_or_null<CallBase>(CallI);
+
+      unsigned OutEdgeCnt = 0;
+      for (auto OE = Cur->OutEdgeBegin(), OEnd = Cur->OutEdgeEnd(); OE != OEnd;
+           ++OE) {
+        const SVF::SVFGEdge *E = *OE;
+        if (!E || !(E->isIntraVFGEdge() || E->isIndirectVFGEdge() ||
+                    E->isCallVFGEdge() || E->isRetVFGEdge()))
+          continue;
+        ++OutEdgeCnt;
+      }
+
+      if (OutEdgeCnt == 0) {
+        AliasR34RefinedUseHit H;
+        H.Hit = true;
+        H.HitKind = "actualparm-leaf";
+        // 中文注释：leaf actualparm 仅用于“判 use”，不把该 leaf 自身写入调用链；
+        // 但必须保留此前路径上已收集到的 caller/callee 调用链信息。
+        H.SuppressCallChain = false;
+        H.EvidenceInst = CallI ? CallI : StartLoadInst;
+        H.TraceFuncs = It.TraceFuncs;
+        H.TraceCalls = It.TraceCalls;
+        OutHits.push_back(std::move(H));
+        continue;
+      }
+
+      if (CB) {
+        appendCallUnique(It.TraceCalls, CB);
+        appendFuncUnique(It.TraceFuncs, CB->getFunction());
+        appendFuncUnique(It.TraceFuncs, CB->getCalledFunction());
+      }
+    }
+
+    if (const Instruction *CI = getStmtInstExact(Cur)) {
+      if (const auto *LI = dyn_cast<LoadInst>(CI)) {
+        if (isFirstLevelLoadUse(LI)) {
+          AliasR34RefinedUseHit H;
+          H.Hit = true;
+          H.HitKind = "load-l1";
+          H.EvidenceInst = LI;
+          H.TraceFuncs = It.TraceFuncs;
+          H.TraceCalls = It.TraceCalls;
+          OutHits.push_back(std::move(H));
+          continue;
+        }
+      } else if (const auto *SI = dyn_cast<StoreInst>(CI)) {
+        // 中文注释：首个 store（由 path.judge 发现）不作为 refine 终点命中，
+        // 但必须允许穿透继续沿其出边遍历。
+        if (isFirstLevelStoreUse(SI) && It.NodeId != SkipFirstNodeId) {
+          AliasR34RefinedUseHit H;
+          H.Hit = true;
+          H.HitKind = "store-l1";
+          H.EvidenceInst = SI;
+          H.TraceFuncs = It.TraceFuncs;
+          H.TraceCalls = It.TraceCalls;
+          OutHits.push_back(std::move(H));
+          continue;
+        }
+      } else if (const auto *GI = dyn_cast<GetElementPtrInst>(CI)) {
+        if (isFirstLevelGepUse(GI)) {
+          AliasR34RefinedUseHit H;
+          H.Hit = true;
+          H.HitKind = "gep-l1";
+          H.EvidenceInst = GI;
+          H.TraceFuncs = It.TraceFuncs;
+          H.TraceCalls = It.TraceCalls;
+          OutHits.push_back(std::move(H));
+          continue;
+        }
+      }
+    }
+
+    for (auto OE = Cur->OutEdgeBegin(), OEnd = Cur->OutEdgeEnd(); OE != OEnd;
+         ++OE) {
+      const SVF::SVFGEdge *E = *OE;
+      if (!E || !(E->isIntraVFGEdge() || E->isIndirectVFGEdge() ||
+                  E->isCallVFGEdge() || E->isRetVFGEdge()))
+        continue;
+      const SVF::SVFGNode *Dst = E->getDstNode();
+      if (!Dst || isInOutNode(Dst))
+        continue;
+      const SVF::NodeID Did = Dst->getId();
+      if (Did == kInvalidSVFGNodeId)
+        continue;
+      const unsigned NextDepth = It.Depth + 1;
+      const size_t K = hash_combine(static_cast<uint64_t>(Did), NextDepth);
+      if (!Visited.insert(K).second)
+        continue;
+      WL.push_back({Did, NextDepth, It.TraceFuncs, It.TraceCalls});
+    }
+  }
+  return static_cast<unsigned>(OutHits.size());
+}
+
 // 中文注释：R3/R4 的 use 加严门槛。
 // 仅当命中的 store 在 SVFG 前向两跳内存在“继续传播证据”时，才保留 use。
 // 这样可过滤掉 store->formalout->actualout 这类仅跨过程桥接、无后续语义节点的噪声。
@@ -8249,7 +8553,21 @@ static bool evaluateForwardUseKillFromOriginTarget(
       }
     }
   };
+  auto markForwardUseWithTrace = [&](const Instruction *EvidenceInst,
+                                     SVF::NodeID HitTargetId,
+                                     ArrayRef<const Function *> ExtraFuncs,
+                                     ArrayRef<const CallBase *> ExtraCalls,
+                                     bool SuppressExtraChain) {
+    markForwardUse(EvidenceInst, HitTargetId);
+    if (SuppressExtraChain)
+      return;
+    for (const Function *F : ExtraFuncs)
+      appendFuncUnique(OutVerdict.TraceFuncs, F);
+    for (const CallBase *CB : ExtraCalls)
+      appendCallUnique(OutVerdict.TraceCalls, CB);
+  };
 
+  bool AnyUseHit = false;
   size_t Head = 0;
   while (Head < WL.size()) {
     WorkItem It = WL[Head++];
@@ -8290,9 +8608,13 @@ static bool evaluateForwardUseKillFromOriginTarget(
         errs() << "\n";
 
         if (!SI) {
-          // 中文注释：用户补充规则——load 后不一定接 store。
-          // 若该 load 不是“仅控制用途”（icmp/branch），则按 use 处理。
+          // 中文注释：load 后未找到 store 时，继续做细化前向追踪。
+          // 命中一级 load/store/gep 或无出边 actualparm 视为 use。
           const bool ControlOnly = isLoadControlOnlyAfterCast(LI);
+          llvm::SmallVector<AliasR34RefinedUseHit, 8> RefinedHits;
+          const unsigned RefinedHitCount = collectR34RefinedUsesFromLoadForward(
+              It.NodeId, LI, Svfg, RefinedHits);
+          const bool Refined = RefinedHitCount > 0;
           const bool IsUseNoStore = !ControlOnly;
           errs() << "[DPPRule15] aliasxproc.r34.path.judge"
                  << " start=" << static_cast<uint64_t>(StartNodeId)
@@ -8300,13 +8622,30 @@ static bool evaluateForwardUseKillFromOriginTarget(
                  << (TargetKind == AliasForwardTargetKind::ToActualOut ? "aout"
                                                                         : "ain")
                  << " target_id=" << static_cast<uint64_t>(It.HitTargetId)
+                 << " refine_hit=" << (Refined ? 1 : 0)
+                 << " refine_hits=" << RefinedHitCount
+                 << " refine_kind="
+                 << ((Refined && RefinedHits.front().HitKind)
+                         ? RefinedHits.front().HitKind
+                         : "none")
                  << " use_no_store=" << (IsUseNoStore ? 1 : 0)
                  << " control_only=" << (ControlOnly ? 1 : 0)
-                 << " use=" << (IsUseNoStore ? 1 : 0)
+                 << " use=" << ((Refined || IsUseNoStore) ? 1 : 0)
                  << " kill=0\n";
+
+          if (Refined) {
+            for (const AliasR34RefinedUseHit &H : RefinedHits) {
+              const Instruction *Evidence = H.EvidenceInst ? H.EvidenceInst : LI;
+              markForwardUseWithTrace(Evidence, It.HitTargetId, H.TraceFuncs,
+                                      H.TraceCalls, H.SuppressCallChain);
+              AnyUseHit = true;
+            }
+            continue;
+          }
           if (IsUseNoStore) {
-            markForwardUse(LI, It.HitTargetId);
-            return true;
+            markForwardUseWithTrace(LI, It.HitTargetId, {}, {}, false);
+            AnyUseHit = true;
+            continue;
           }
           // 仅控制用途，不算 use，终止当前路径。
           continue;
@@ -8328,8 +8667,26 @@ static bool evaluateForwardUseKillFromOriginTarget(
                << "\n";
 
         if (IsUse && HasStoreForward2Hop) {
-          markForwardUse(LI, It.HitTargetId);
-          return true;
+          // 中文注释：出现“load -> store 且有后续传播”仅作为 refine 前置条件，
+          // 不直接把当前 load 记为 use，最终是否记 use 由 refine 命中决定。
+          llvm::SmallVector<AliasR34RefinedUseHit, 8> RefinedHits;
+          const unsigned RefinedHitCount = collectR34RefinedUsesFromLoadForward(
+              It.NodeId, LI, Svfg, RefinedHits, StoreNodeId);
+          errs() << "[DPPRule15] aliasxproc.r34.post-use-refine"
+                 << " start=" << static_cast<uint64_t>(StartNodeId)
+                 << " target_kind="
+                 << (TargetKind == AliasForwardTargetKind::ToActualOut ? "aout"
+                                                                        : "ain")
+                 << " target_id=" << static_cast<uint64_t>(It.HitTargetId)
+                 << " refine_hits=" << RefinedHitCount
+                 << " budget=8\n";
+          for (const AliasR34RefinedUseHit &H : RefinedHits) {
+            const Instruction *Evidence = H.EvidenceInst ? H.EvidenceInst : LI;
+            markForwardUseWithTrace(Evidence, It.HitTargetId, H.TraceFuncs,
+                                    H.TraceCalls, H.SuppressCallChain);
+            AnyUseHit = true;
+          }
+          continue;
         }
         // kill 命中：终止当前路径，不触发风险。
         continue;
@@ -8354,7 +8711,7 @@ static bool evaluateForwardUseKillFromOriginTarget(
       WL.push_back({Did, It.HitTarget, It.HitTargetId, It.Depth + 1});
     }
   }
-  return false;
+  return AnyUseHit;
 }
 
 // 中文注释：把“actualin + actualout-seed -> origin -> 风险判定”抽成公共入口。
@@ -8708,6 +9065,24 @@ static ChainOutcome analyzeChainFromCall(
   llvm::SmallVector<const CallBase *, 8> CurTraceCalls;
   if (TraceCallsIn && !TraceCallsIn->empty())
     CurTraceCalls.append(TraceCallsIn->begin(), TraceCallsIn->end());
+  if (Info) {
+    // 中文注释：记录锚点调用链（独立于 use 链），用于最终日志输出 anchor.path。
+    Info->ValueFlowBackwardCalls.clear();
+    Info->ValueFlowBackwardCalls.append(CurTraceCalls.begin(),
+                                        CurTraceCalls.end());
+    Info->ValueFlowBackwardFuncs.clear();
+    for (const CallBase *CB : CurTraceCalls) {
+      if (!CB)
+        continue;
+      appendFuncUnique(Info->ValueFlowBackwardFuncs, CB->getFunction());
+      appendFuncUnique(Info->ValueFlowBackwardFuncs,
+                       resolveDirectCalleeFromCallsite(CB));
+    }
+    if (Info->ValueFlowBackwardFuncs.empty()) {
+      for (const Function *FPath : CurTraceFuncs)
+        appendFuncUnique(Info->ValueFlowBackwardFuncs, FPath);
+    }
+  }
   // 中文注释：R3/R4 门禁标记。仅当当前锚点存在“未 kill 的 free steps”时才开启。
   bool EnableAliasXProcForwardR34 = false;
 
@@ -8723,6 +9098,8 @@ static ChainOutcome analyzeChainFromCall(
       return true;
     };
     if (A.UseInst != B.UseInst)
+      return false;
+    if (A.Kind != B.Kind)
       return false;
     if (A.ContextAnchorInst != B.ContextAnchorInst)
       return false;
@@ -8876,13 +9253,19 @@ static ChainOutcome analyzeChainFromCall(
       errs() << "<null>";
     errs() << "\n";
 
-    if (tryCecrPriorityRetKill(AnchorInst, SourceInfo, CECRPriorityKillInst)) {
-      CECRPriorityKillApplied = true;
-      CECRPriorityKillKind = "ret";
-    } else if (tryCecrPriorityStoreKill(AnchorInst, Func, SourceInfo,
-                                        DanglingVPre, VirtualCtx, Ctx.InstMap,
-                                        Ctx.Pag,
-                                        CECRPriorityKillInst)) {
+    // NOTE:
+    // 暂时禁用 CECR 前置 ret-kill，避免在 steps/use/crce 分析前被提前短路。
+    // ret-kill 统一复用后置 isRetWindowKill(...) 逻辑（已考虑 use/escape 约束）。
+    // if (tryCecrPriorityRetKill(AnchorInst, SourceInfo, CECRPriorityKillInst)) {
+    //   CECRPriorityKillApplied = true;
+    //   CECRPriorityKillKind = "ret";
+    // } else if (tryCecrPriorityStoreKill(AnchorInst, Func, SourceInfo,
+    //                                     DanglingVPre, VirtualCtx, Ctx.InstMap,
+    //                                     Ctx.Pag,
+    //                                     CECRPriorityKillInst)) {
+    if (tryCecrPriorityStoreKill(AnchorInst, Func, SourceInfo, DanglingVPre,
+                                 VirtualCtx, Ctx.InstMap, Ctx.Pag,
+                                 CECRPriorityKillInst)) {
       CECRPriorityKillApplied = true;
       CECRPriorityKillKind = "store";
     }
@@ -10305,9 +10688,10 @@ static ChainOutcome analyzeChainFromCall(
           }
 
           // uaf/df 语义 use 判定（去 cast 后 steps 已比较）：
-          // - icmp/br/ret/phi 等控制传播不算 use；
-          // - load/store 需满足 ptrop == TailVal；
           // - 子指针解引用 use：Freed steps 作为前缀，后续出现额外 load；
+          //   命中即算 use（含控制使用，如 switch/icmp）。
+          // - 其余控制传播（icmp/br/ret/phi）不算 use；
+          // - load/store 可由 ptrop == TailVal 触发 use；
           // - actualparam 且目标函数无函数体（库函数）算 use；
           // - 非锚点 free（双重释放）算 use。
           bool IsVulnUse = false;
@@ -10315,16 +10699,15 @@ static ChainOutcome analyzeChainFromCall(
               (U.Kind == PropagationKind::FreeCall && U.Inst == AnchorInst);
           const bool IsChildDerefUse =
               stepsHasDerefLoadAfterFreedPrefix(Cand->Steps, FreedE->Steps);
-          if (isControlOnlyPropagationInst(U.Inst))
+          if (IsChildDerefUse)
+            IsVulnUse = true;
+          else if (isControlOnlyPropagationInst(U.Inst))
             IsVulnUse = false;
           else if (U.Kind == PropagationKind::AliasXProcUse)
             IsVulnUse = true;
           else if (IsEscapeUse)
             IsVulnUse = true;
           else if (isLoadStoreUseByTailVal(U))
-            IsVulnUse = true;
-          else if (IsChildDerefUse &&
-                   (U.FromActualParm || U.Kind == PropagationKind::FreeCall))
             IsVulnUse = true;
           else if (IsAnchorSelfFree) {
             if (!AnchorSelfReachable) {
@@ -10708,6 +11091,15 @@ static ChainOutcome analyzeChainFromCall(
         llvm::SmallVector<const Function *, 8> TraceFuncs;
         llvm::SmallVector<const CallBase *, 8> TraceCalls;
       };
+      auto appendCallAdjDedup =
+          [](llvm::SmallVectorImpl<const CallBase *> &Out,
+             const CallBase *CB) {
+            if (!CB)
+              return;
+            if (!Out.empty() && Out.back() == CB)
+              return;
+            Out.push_back(CB);
+          };
 
       auto resolveCrceCallees =
           [&](const CallBase *CB, const SVF::ActualParmVFGNode *AP,
@@ -10891,9 +11283,9 @@ static ChainOutcome analyzeChainFromCall(
               if (K.Callee)
                 M.TraceFuncs.push_back(K.Callee);
             }
-            M.TraceCalls.append(Item.TraceCalls.begin(), Item.TraceCalls.end());
-            if (Item.CallSite)
-              M.TraceCalls.push_back(Item.CallSite);
+            for (const CallBase *CB : Item.TraceCalls)
+              appendCallAdjDedup(M.TraceCalls, CB);
+            appendCallAdjDedup(M.TraceCalls, Item.CallSite);
             M.CalleeStepsRaw.append(CalleeE.Steps.begin(), CalleeE.Steps.end());
             M.CalleeStepsTrimmed = trimFirstLoadForCrce(CalleeE.Steps);
             M.MergedSteps.append(M.CallerSteps.begin(), M.CallerSteps.end());
@@ -10966,8 +11358,9 @@ static ChainOutcome analyzeChainFromCall(
                 if (Callee2 && (NP.TraceFuncs.empty() ||
                                 NP.TraceFuncs.back() != Callee2))
                   NP.TraceFuncs.push_back(Callee2);
-                NP.TraceCalls.append(M.TraceCalls.begin(), M.TraceCalls.end());
-                NP.TraceCalls.push_back(CB2);
+                for (const CallBase *CBX : M.TraceCalls)
+                  appendCallAdjDedup(NP.TraceCalls, CBX);
+                appendCallAdjDedup(NP.TraceCalls, CB2);
                 errs() << "[DPPRule15] crce.recurse call=" << *CB2
                        << " reason=uncovered depth=" << NP.Depth
                        << " callee=" << Callee2->getName() << "\n";
@@ -11428,6 +11821,9 @@ static ChainOutcome analyzeChainFromCall(
         }
         UseTraceInfo T;
         T.UseInst = EU.Inst;
+        T.Kind = (EU.Kind == PropagationKind::FreeCall)
+                     ? UseTraceInfo::SinkKind::Free
+                     : UseTraceInfo::SinkKind::Use;
         fillUseTraceContext(T);
         if (Rec) {
           T.Calls.append(Rec->TraceCalls.begin(), Rec->TraceCalls.end());
@@ -11990,17 +12386,204 @@ static ChainOutcome analyzeChainFromCall(
         T.UseInst = XProc.Verdict.EvidenceInst
                         ? XProc.Verdict.EvidenceInst
                         : static_cast<const Instruction *>(Anchor);
+        // 中文注释：AliasXProc 证据点若是 dealloc 调用（如第二次 free），
+        // 必须映射为 Free sink，避免 DF 被误标成 UAF。
+        if (const auto *CB = dyn_cast_or_null<CallBase>(T.UseInst)) {
+          T.Kind = DPPRule15G::isDeallocCall(CB)
+                       ? UseTraceInfo::SinkKind::Free
+                       : UseTraceInfo::SinkKind::Use;
+        } else {
+          T.Kind = UseTraceInfo::SinkKind::Use;
+        }
         fillUseTraceContext(T);
-        // 中文注释：先拼后向前缀，再拼前向后缀，保证 free->...->origin->...->use 语义完整。
-        for (const CallBase *CB : CurTraceCalls)
-          appendCallWithAdjDedup(T.Calls, CB);
-        for (const CallBase *CB : ExtraCalls)
-          appendCallWithAdjDedup(T.Calls, CB);
-        for (const Function *FPath : CurTraceFuncs)
-          appendFuncWithAdjDedup(T.FuncPath, FPath);
-        for (const Function *FPath : ExtraFuncs)
-          appendFuncWithAdjDedup(T.FuncPath, FPath);
+
+        if (Info && Info->ValueFlowBackwardCalls.empty()) {
+          llvm::SmallVector<const CallBase *, 16> RawCalls;
+          RawCalls.append(CurTraceCalls.begin(), CurTraceCalls.end());
+          RawCalls.append(ExtraCalls.begin(), ExtraCalls.end());
+          const Function *AnchorF = AnchorInst ? AnchorInst->getFunction() : nullptr;
+          if (AnchorF && !RawCalls.empty()) {
+            size_t EndAt = RawCalls.size();
+            bool FoundAnchorCall = false;
+            for (size_t I = 0; I < RawCalls.size(); ++I) {
+              const CallBase *CB = RawCalls[I];
+              if (!CB)
+                continue;
+              if (resolveDirectCalleeFromCallsite(CB) == AnchorF) {
+                EndAt = I + 1;
+                FoundAnchorCall = true;
+                break;
+              }
+            }
+            // 中文注释：命中 anchor 调用边即记录前缀，包含“anchor 边在末尾”的情况。
+            if (FoundAnchorCall) {
+              llvm::SmallVector<const CallBase *, 16> AnchorPrefix(
+                  RawCalls.begin(), RawCalls.begin() + EndAt);
+              AnchorPrefix =
+                  normalizeTraceCallsiteOrder(AnchorPrefix, AnchorInst);
+              Info->ValueFlowBackwardCalls.clear();
+              Info->ValueFlowBackwardCalls.append(AnchorPrefix.begin(),
+                                                  AnchorPrefix.end());
+              Info->ValueFlowBackwardFuncs.clear();
+              for (const CallBase *CB : Info->ValueFlowBackwardCalls) {
+                if (!CB)
+                  continue;
+                appendFuncUnique(Info->ValueFlowBackwardFuncs, CB->getFunction());
+                appendFuncUnique(Info->ValueFlowBackwardFuncs,
+                                 resolveDirectCalleeFromCallsite(CB));
+              }
+            }
+          }
+        }
+        auto hasDirectCallerToCallee = [&](const Function *Caller,
+                                           const Function *Callee) -> bool {
+          if (!Caller || !Callee || Caller->isDeclaration())
+            return false;
+          for (const BasicBlock &BB : *Caller) {
+            for (const Instruction &I : BB) {
+              const auto *CB = dyn_cast<CallBase>(&I);
+              if (!CB)
+                continue;
+              if (resolveDirectCalleeFromCallsite(CB) == Callee)
+                return true;
+            }
+          }
+          return false;
+        };
+
+        llvm::SmallVector<const CallBase *, 16> ExtraCallsNorm(
+            ExtraCalls.begin(), ExtraCalls.end());
         const Function *UseF = T.UseInst ? T.UseInst->getFunction() : nullptr;
+        bool DropAnchorOnlyIngress = false;
+        // 中文注释：去除后链中与前链相同的公共前缀，避免重复拼接同一段 callsite。
+        size_t CommonPrefix = 0;
+        while (CommonPrefix < CurTraceCalls.size() &&
+               CommonPrefix < ExtraCallsNorm.size() &&
+               CurTraceCalls[CommonPrefix] == ExtraCallsNorm[CommonPrefix]) {
+          ++CommonPrefix;
+        }
+        if (CommonPrefix) {
+          ExtraCallsNorm.erase(ExtraCallsNorm.begin(),
+                               ExtraCallsNorm.begin() + CommonPrefix);
+        }
+
+        // 中文注释：若当前无前链、后链仅表示“caller->anchor 函数”的入链，
+        // 且后链中不存在非 anchor callee，则不把该入链并入 use.path。
+        // 典型场景：double-free 中 use.inst 落在 caller，本轮后链仅用于定位 anchor。
+        if (CurTraceCalls.empty() && !ExtraCallsNorm.empty() && AnchorInst &&
+            UseF) {
+          const Function *AnchorF = AnchorInst->getFunction();
+          if (AnchorF && UseF != AnchorF) {
+            bool HasNonAnchorCallee = false;
+            const Function *FirstCaller =
+                ExtraCallsNorm.front() ? ExtraCallsNorm.front()->getFunction()
+                                       : nullptr;
+            const Function *LastCallee = nullptr;
+            for (const CallBase *CB : ExtraCallsNorm) {
+              const Function *Callee = resolveDirectCalleeFromCallsite(CB);
+              LastCallee = Callee ? Callee : LastCallee;
+              if (Callee && Callee != AnchorF)
+                HasNonAnchorCallee = true;
+            }
+            if (!HasNonAnchorCallee && FirstCaller == UseF &&
+                LastCallee == AnchorF) {
+              DropAnchorOnlyIngress = true;
+              ExtraCallsNorm.clear();
+            }
+          }
+        }
+
+        // 中文注释：只有“前链尾 -> 后链首”在调用语义上连通时才拼接；
+        // 否则 use 链仅使用后链，避免把 anchor 链硬拼进 use.path。
+        bool SplicePrefix = true;
+        if (DropAnchorOnlyIngress)
+          SplicePrefix = false;
+        if (!CurTraceCalls.empty() && !ExtraCallsNorm.empty()) {
+          const CallBase *TailCB = CurTraceCalls.back();
+          const CallBase *HeadCB = ExtraCallsNorm.front();
+          const Function *PrevTail =
+              TailCB ? resolveDirectCalleeFromCallsite(TailCB) : nullptr;
+          const Function *NextHead = HeadCB ? HeadCB->getFunction() : nullptr;
+          if (PrevTail && NextHead) {
+            const bool Connected =
+                (PrevTail == NextHead) ||
+                hasDirectCallerToCallee(PrevTail, NextHead);
+            if (!Connected)
+              SplicePrefix = false;
+          }
+        } else if (!CurTraceCalls.empty() && ExtraCallsNorm.empty()) {
+          // 中文注释：后链为空时，使用 use.inst 所在函数作为“后链首函数”
+          // 做同样的连通性判断；不连通则不拼接锚点前缀。
+          const CallBase *TailCB = CurTraceCalls.back();
+          const Function *PrevTail =
+              TailCB ? resolveDirectCalleeFromCallsite(TailCB) : nullptr;
+          const Function *NextHead = UseF;
+          if (PrevTail && NextHead) {
+            const bool Connected =
+                (PrevTail == NextHead) ||
+                hasDirectCallerToCallee(PrevTail, NextHead);
+            if (!Connected)
+              SplicePrefix = false;
+          }
+        }
+
+        // 中文注释：连通时拼接后向前缀 + 前向后缀；不连通时仅保留后缀（use 链）。
+        if (SplicePrefix) {
+          for (const CallBase *CB : CurTraceCalls)
+            appendCallWithAdjDedup(T.Calls, CB);
+        }
+        for (const CallBase *CB : ExtraCallsNorm)
+          appendCallWithAdjDedup(T.Calls, CB);
+
+        // 中文注释：若 callsite 序列中出现“前一条 callee 与后一条 caller
+        // 不连通”的断链，仅保留断链后的后缀，避免把 anchor 链误拼进 use 链。
+        if (T.Calls.size() > 1) {
+          size_t KeepFrom = 0;
+          for (size_t I = 0; I + 1 < T.Calls.size(); ++I) {
+            const CallBase *L = T.Calls[I];
+            const CallBase *R = T.Calls[I + 1];
+            const Function *LeftTail =
+                L ? resolveDirectCalleeFromCallsite(L) : nullptr;
+            const Function *RightHead = R ? R->getFunction() : nullptr;
+            if (!LeftTail || !RightHead)
+              continue;
+            const bool Connected =
+                (LeftTail == RightHead) ||
+                hasDirectCallerToCallee(LeftTail, RightHead);
+            if (!Connected)
+              KeepFrom = I + 1;
+          }
+          if (KeepFrom > 0 && KeepFrom < T.Calls.size()) {
+            T.Calls.erase(T.Calls.begin(), T.Calls.begin() + KeepFrom);
+          }
+        }
+
+        // 中文注释：统一 use.trace 的 callsite 顺序语义，后续日志与插桩都按外->内解释。
+        T.Calls = normalizeTraceCallsiteOrder(T.Calls, T.UseInst);
+
+        // 中文注释：优先按 callsite 还原真实调用链（caller->callee），
+        // 避免把值流遍历顺序直接当成调用链输出。
+        auto appendCallerCalleeFromCall = [&](const CallBase *CB) {
+          if (!CB)
+            return;
+          appendFuncWithAdjDedup(T.FuncPath, CB->getFunction());
+          appendFuncWithAdjDedup(T.FuncPath, resolveDirectCalleeFromCallsite(CB));
+        };
+        for (const CallBase *CB : T.Calls)
+          appendCallerCalleeFromCall(CB);
+
+        // 无 callsite 时退化到原函数集合，保证路径可读。
+        if (T.FuncPath.empty()) {
+          if (SplicePrefix) {
+            for (const Function *FPath : CurTraceFuncs)
+              appendFuncWithAdjDedup(T.FuncPath, FPath);
+          }
+          if (!DropAnchorOnlyIngress) {
+            for (const Function *FPath : ExtraFuncs)
+              appendFuncWithAdjDedup(T.FuncPath, FPath);
+          }
+        }
+
         if (UseF)
           appendFuncWithAdjDedup(T.FuncPath, UseF);
         fillPerChainInOutNodeIds(T, Chain);
@@ -12049,6 +12632,47 @@ static ChainOutcome analyzeChainFromCall(
       if (!Seen)
         Info->UseTraces.push_back(UT);
     }
+
+    // 中文注释：RiskChains 仅表示 anchor 调用链，不再用 use.trace 覆盖。
+    // 若当前未显式收集到 anchor 链，则用 backward 链做兜底。
+    if (Info->RiskChains.empty() && !Info->ValueFlowBackwardCalls.empty()) {
+      DPPRule15GResult::DeallocCallInfo::CallChainInfo AnchorChain;
+      AnchorChain.Calls.append(Info->ValueFlowBackwardCalls.begin(),
+                               Info->ValueFlowBackwardCalls.end());
+      Info->RiskChains.push_back(std::move(AnchorChain));
+    }
+
+    // 中文注释：UseChains 专用于 use/free sink 的调用链展示与映射。
+    Info->UseChains.clear();
+    auto sameCallSeq = [](ArrayRef<const CallBase *> A,
+                          ArrayRef<const CallBase *> B) -> bool {
+      if (A.size() != B.size())
+        return false;
+      for (size_t I = 0; I < A.size(); ++I) {
+        if (A[I] != B[I])
+          return false;
+      }
+      return true;
+    };
+    for (const UseTraceInfo &UT : Info->UseTraces) {
+      const llvm::SmallVector<const CallBase *, 16> OrderedCalls =
+          normalizeTraceCallsiteOrder(UT.Calls, UT.UseInst);
+      if (OrderedCalls.empty())
+        continue;
+      bool SeenChain = false;
+      for (const auto &RC : Info->UseChains) {
+        if (sameCallSeq(RC.Calls, OrderedCalls)) {
+          SeenChain = true;
+          break;
+        }
+      }
+      if (SeenChain)
+        continue;
+      DPPRule15GResult::DeallocCallInfo::CallChainInfo C;
+      C.Calls.append(OrderedCalls.begin(), OrderedCalls.end());
+      Info->UseChains.push_back(std::move(C));
+    }
+
     Info->HasUseBeforeKill = !Info->UseTraces.empty();
   }
 
@@ -12142,6 +12766,308 @@ DPPRule15G::Result DPPRule15G::run(Module &M, AnalysisManager<Module> &AM) {
 
     R.DeallocCalls.push_back(std::move(Info));
   }
+
+  // 中文注释：根据 Rule15 分析结果构建“仅控制流证据”的轻量插桩计划。
+  // 运行时只记录“顶层点”执行，不在插桩阶段做 UAF/DF 判定。
+  DPPTraceRiskPlan RiskPlan;
+  SmallPtrSet<const Function *, 32> SeenMapFuncs;
+  SmallPtrSet<const BasicBlock *, 32> SeenCondBlocks;
+  SmallPtrSet<const Instruction *, 32> SeenFlagIncSites;
+  SmallPtrSet<const Instruction *, 32> SeenFlagDecSites;
+
+  auto addCondBlock = [&](const BasicBlock *BB) {
+    if (!BB)
+      return;
+    if (!SeenCondBlocks.insert(BB).second)
+      return;
+    RiskPlan.ConditionalBlocks.push_back(BB);
+  };
+
+  auto addMapFunc = [&](const Function *F) {
+    if (!F || F->isDeclaration())
+      return;
+    if (!SeenMapFuncs.insert(F).second)
+      return;
+    RiskPlan.MapFunctions.push_back(F);
+    // 中文注释：值流相关函数保持“函数内全 BB 条件插桩”，用于运行时还原控制流。
+    for (const BasicBlock &BB : *F)
+      addCondBlock(&BB);
+  };
+
+  auto addFlagIncSite = [&](const Instruction *I) {
+    if (!I)
+      return;
+    if (!SeenFlagIncSites.insert(I).second)
+      return;
+    RiskPlan.FlagIncSites.push_back(I);
+  };
+
+  auto addFlagDecSite = [&](const Instruction *I) {
+    if (!I)
+      return;
+    if (!SeenFlagDecSites.insert(I).second)
+      return;
+    RiskPlan.FlagDecSites.push_back(I);
+  };
+
+  auto getTopPoint = [&](ArrayRef<const CallBase *> Calls,
+                         const Instruction *Fallback) -> const Instruction * {
+    // 中文注释：最上层点统一取“外层第一条 callsite”；无调用链时回退当前指令。
+    const llvm::SmallVector<const CallBase *, 16> OrderedCalls =
+        normalizeTraceCallsiteOrder(Calls, Fallback);
+    if (!OrderedCalls.empty()) {
+      const CallBase *TopCall = OrderedCalls.front();
+      return TopCall;
+    }
+    return Fallback;
+  };
+
+  using UseTraceInfo = DPPRule15GResult::DeallocCallInfo::UseTraceInfo;
+  struct ObjectKey final {
+    const Instruction *AnchorInst = nullptr;
+    const Instruction *DefOriginInst = nullptr;
+    int DefOriginMSSAPhiId = -1;
+    bool operator<(const ObjectKey &O) const {
+      return std::tie(AnchorInst, DefOriginInst, DefOriginMSSAPhiId) <
+             std::tie(O.AnchorInst, O.DefOriginInst, O.DefOriginMSSAPhiId);
+    }
+  };
+
+  std::map<ObjectKey, uint32_t> ObjectIdMap;
+  uint32_t NextObjectId = 1;
+  uint32_t NextChainId = 1;
+
+  auto getOrCreateObjectId = [&](const Instruction *AnchorInst,
+                                 const Instruction *DefOriginInst,
+                                 int DefOriginMSSAPhiId) -> uint32_t {
+    ObjectKey K{AnchorInst, DefOriginInst, DefOriginMSSAPhiId};
+    auto It = ObjectIdMap.find(K);
+    if (It != ObjectIdMap.end())
+      return It->second;
+    const uint32_t NewId = NextObjectId++;
+    ObjectIdMap.emplace(K, NewId);
+    return NewId;
+  };
+
+  auto resolveDirectCallee = [](const CallBase *CB) -> const Function * {
+    if (!CB)
+      return nullptr;
+    if (const Function *CF = CB->getCalledFunction())
+      return CF;
+    const Value *CV = CB->getCalledOperand();
+    if (!CV)
+      return nullptr;
+    CV = CV->stripPointerCasts();
+    return dyn_cast<Function>(CV);
+  };
+
+  auto addObjectChain = [&](uint32_t ObjectId, DPPTraceRiskPlan::SiteType Type,
+                            ArrayRef<const CallBase *> Calls,
+                            const Instruction *SinkInst) {
+    const llvm::SmallVector<const CallBase *, 16> OrderedCalls =
+        normalizeTraceCallsiteOrder(Calls, SinkInst);
+    const uint32_t ChainId = NextChainId++;
+    uint32_t StepNo = 0;
+    // 中文注释：调用链统一按“最外层 -> 最内层”写出，便于离线按步骤重放。
+    for (const CallBase *CS : OrderedCalls) {
+      DPPTraceRiskPlan::ObjectChainStep S;
+      S.ObjectId = ObjectId;
+      S.ChainId = ChainId;
+      S.Type = Type;
+      S.StepNo = StepNo++;
+      S.CallSite = CS;
+      S.Callee = resolveDirectCallee(CS);
+      RiskPlan.ObjectChainSteps.push_back(S);
+    }
+    DPPTraceRiskPlan::ObjectSinkPoint Sink;
+    Sink.ObjectId = ObjectId;
+    Sink.ChainId = ChainId;
+    Sink.Type = Type;
+    Sink.Inst = SinkInst;
+    RiskPlan.ObjectSinks.push_back(Sink);
+  };
+
+  for (const auto &Info : R.DeallocCalls) {
+    if (!Info.Call || !Info.HasUseBeforeKill)
+      continue;
+
+    // 中文注释：anchor 链优先使用 RiskChains（专用 anchor 链），
+    // 若为空则回退到 backward 链，避免误用 use 链导致 anchor 错位。
+    llvm::SmallVector<const CallBase *, 16> AnchorCallsGlobalStorage;
+    if (!Info.RiskChains.empty()) {
+      AnchorCallsGlobalStorage =
+          normalizeTraceCallsiteOrder(Info.RiskChains.front().Calls, Info.Call);
+    } else if (!Info.ValueFlowBackwardCalls.empty()) {
+      AnchorCallsGlobalStorage =
+          normalizeTraceCallsiteOrder(Info.ValueFlowBackwardCalls, Info.Call);
+    }
+    ArrayRef<const CallBase *> AnchorCallsGlobal(AnchorCallsGlobalStorage);
+
+    const Instruction *AnchorTopInst =
+        getTopPoint(AnchorCallsGlobal, Info.Call);
+    const Function *AnchorTopFunc =
+        AnchorTopInst ? AnchorTopInst->getFunction() : nullptr;
+
+    // 中文注释：最上层函数由点位单独处理，不参与 ConditionalBlocks 的 BB 入口插桩。
+    SmallPtrSet<const Function *, 4> SkipFullMapFuncs;
+    if (AnchorTopFunc)
+      SkipFullMapFuncs.insert(AnchorTopFunc);
+    for (const auto &UT : Info.UseTraces) {
+      if (!UT.UseInst)
+        continue;
+      const llvm::SmallVector<const CallBase *, 16> OrderedUseCalls =
+          normalizeTraceCallsiteOrder(UT.Calls, UT.UseInst);
+      const Instruction *UseTopInst = getTopPoint(OrderedUseCalls, UT.UseInst);
+      const Function *UseTopFunc = UseTopInst ? UseTopInst->getFunction() : nullptr;
+      if (UseTopFunc)
+        SkipFullMapFuncs.insert(UseTopFunc);
+      if (AnchorTopFunc && UseTopFunc && AnchorTopFunc != UseTopFunc) {
+        errs() << "[DPPRule15][trace-plan][warn] top-func-mismatch anchorTop="
+               << AnchorTopFunc->getName() << " useTop="
+               << UseTopFunc->getName() << "\n";
+      }
+    }
+
+    auto addMapFuncMaybe = [&](const Function *F) {
+      if (!F)
+        return;
+      if (SkipFullMapFuncs.count(F))
+        return;
+      addMapFunc(F);
+    };
+
+    auto addMapFuncFromInstMaybe = [&](const Instruction *I) {
+      if (!I)
+        return;
+      addMapFuncMaybe(I->getFunction());
+    };
+
+    auto addMapFuncFromCallMaybe = [&](const CallBase *CB) {
+      if (!CB)
+        return;
+      addMapFuncMaybe(CB->getFunction());
+      if (const Function *CalleeF = CB->getCalledFunction())
+        addMapFuncMaybe(CalleeF);
+    };
+
+    // 中文注释：把值流相关函数全集加入 map 输出，便于离线精确还原 func/bb。
+    addMapFuncMaybe(Info.Call->getFunction());
+    for (const Function *F : Info.ValueFlowBackwardFuncs)
+      addMapFuncMaybe(F);
+    for (const Function *F : Info.ValueFlowForwardFuncs)
+      addMapFuncMaybe(F);
+    for (const auto &RC : Info.RiskChains)
+      for (const CallBase *CB : RC.Calls)
+        addMapFuncFromCallMaybe(CB);
+    for (const CallBase *CB : Info.ValueFlowBackwardCalls)
+      addMapFuncFromCallMaybe(CB);
+    addMapFuncFromInstMaybe(AnchorTopInst);
+
+    const Instruction *DefaultDefOriginInst = nullptr;
+    for (const Value *DV : Info.DefOriginValues) {
+      if (const auto *DI = dyn_cast_or_null<Instruction>(DV)) {
+        DefaultDefOriginInst = DI;
+        break;
+      }
+    }
+
+    std::map<uint32_t, bool> AnchorAddedByObject;
+    ArrayRef<const CallBase *> AnchorCalls = AnchorCallsGlobal;
+
+    // 中文注释：anchor 最上层点先开门并记录自身，解决“同一 BB 入口先判 flag=0 导致漏记”。
+    addFlagIncSite(AnchorTopInst);
+
+    // 中文注释：每个 use/free sink 独立布置窗口；是否为 UAF/DF 留给离线脚本判定。
+    for (const auto &UT : Info.UseTraces) {
+      if (!UT.UseInst)
+        continue;
+      const llvm::SmallVector<const CallBase *, 16> OrderedUseCalls =
+          normalizeTraceCallsiteOrder(UT.Calls, UT.UseInst);
+
+      addMapFuncMaybe(UT.UseInst->getFunction());
+      for (const Function *F : UT.FuncPath)
+        addMapFuncMaybe(F);
+      for (const CallBase *CB : OrderedUseCalls)
+        addMapFuncFromCallMaybe(CB);
+
+      const Instruction *UseTopInst = getTopPoint(OrderedUseCalls, UT.UseInst);
+      addMapFuncFromInstMaybe(UseTopInst);
+
+      // 中文注释：若 anchor/use 的最上层点位于同一函数，则把二者之间
+      // “可能经过”的中间 BB 加入条件插桩，补齐顶层控制流窗口。
+      const BasicBlock *AnchorTopBB =
+          AnchorTopInst ? AnchorTopInst->getParent() : nullptr;
+      const BasicBlock *UseTopBB =
+          UseTopInst ? UseTopInst->getParent() : nullptr;
+      if (AnchorTopBB && UseTopBB &&
+          AnchorTopBB->getParent() == UseTopBB->getParent() &&
+          AnchorTopBB != UseTopBB) {
+        const Function *TopF = AnchorTopBB->getParent();
+        for (const BasicBlock &MidBB : *TopF) {
+          if (&MidBB == AnchorTopBB || &MidBB == UseTopBB)
+            continue;
+          if (!isPotentiallyReachable(AnchorTopBB, &MidBB))
+            continue;
+          if (!isPotentiallyReachable(&MidBB, UseTopBB))
+            continue;
+          addCondBlock(&MidBB);
+        }
+      }
+
+      const Instruction *ObjAnchorInst =
+          UT.ContextAnchorInst ? UT.ContextAnchorInst : Info.Call;
+      const Instruction *ObjDefOriginInst =
+          UT.ContextDefOriginInst ? UT.ContextDefOriginInst
+                                  : DefaultDefOriginInst;
+      const int ObjMSSAPhiId = UT.ContextDefOriginMSSAPhiId;
+      const uint32_t ObjectId =
+          getOrCreateObjectId(ObjAnchorInst, ObjDefOriginInst, ObjMSSAPhiId);
+
+      if (!AnchorAddedByObject[ObjectId]) {
+        // 中文注释：若全局 anchor 链为空，尝试从当前 use 链提取“到 anchor 函数为止”的前缀。
+        ArrayRef<const CallBase *> AnchorCallsForObject = AnchorCalls;
+        llvm::SmallVector<const CallBase *, 8> AnchorCallsDerived;
+        if (AnchorCallsForObject.empty()) {
+          const Instruction *CtxAnchorInst =
+              UT.ContextAnchorInst ? UT.ContextAnchorInst : Info.Call;
+          const Function *CtxAnchorFunc =
+              CtxAnchorInst ? CtxAnchorInst->getFunction() : nullptr;
+          if (CtxAnchorFunc) {
+            bool HitAnchor = false;
+            for (const CallBase *CB : OrderedUseCalls) {
+              if (!CB)
+                continue;
+              AnchorCallsDerived.push_back(CB);
+              if (resolveDirectCallee(CB) == CtxAnchorFunc) {
+                HitAnchor = true;
+                break;
+              }
+            }
+            if (HitAnchor)
+              AnchorCallsForObject = AnchorCallsDerived;
+          }
+        }
+        addObjectChain(ObjectId, DPPTraceRiskPlan::SiteType::AnchorFree,
+                       AnchorCallsForObject, Info.Call);
+        AnchorAddedByObject[ObjectId] = true;
+      }
+
+      const DPPTraceRiskPlan::SiteType SinkType =
+          (UT.Kind == UseTraceInfo::SinkKind::Free)
+              ? DPPTraceRiskPlan::SiteType::FreeSink
+              : DPPTraceRiskPlan::SiteType::UseSink;
+      addObjectChain(ObjectId, SinkType, OrderedUseCalls, UT.UseInst);
+
+      // 中文注释：use 顶层点由“log_if + dec”一体化处理，不再走 PointCondLogSites。
+      addFlagDecSite(UseTopInst);
+    }
+  }
+
+  if (!RiskPlan.MapFunctions.empty() || !RiskPlan.PointAlwaysLogSites.empty() ||
+      !RiskPlan.PointCondLogSites.empty() || !RiskPlan.FlagIncSites.empty() ||
+      !RiskPlan.FlagDecSites.empty() || !RiskPlan.FlagDecBlocks.empty() ||
+      !RiskPlan.ObjectChainSteps.empty() || !RiskPlan.ObjectSinks.empty())
+    dppTraceInstrumentRiskPlan(M, RiskPlan);
 
   return R;
 }
