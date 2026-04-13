@@ -1206,6 +1206,12 @@ static IntUseConstraintInfo16 analyzeConstraintForUse(
             const Value *ActualArg = stripNoopIntCasts(CB->getArgOperand(ArgNo));
             if (!ActualArg || !isIntLikeType(ActualArg->getType()))
                 continue;
+            const Value *AnchorPtr = nullptr;
+            if (const auto *ALI =
+                    dyn_cast_or_null<LoadInst>(stripNoopIntCasts(ActualArg))) {
+                const Value *P = ALI->getPointerOperand();
+                AnchorPtr = P ? P->stripPointerCasts() : nullptr;
+            }
 
             const Function *CallerF = CB->getFunction();
             if (!CallerF)
@@ -1250,6 +1256,44 @@ static IntUseConstraintInfo16 analyzeConstraintForUse(
                                     PolarityKnown = true;
                                     TrueEdgeToTarget = TReach;
                                 } else {
+                                    auto blockStoresConstToAnchor =
+                                        [&](const BasicBlock *BB) -> bool {
+                                        if (!BB || !AnchorPtr)
+                                            return false;
+                                        for (const Instruction &SIRef : *BB) {
+                                            const auto *SI =
+                                                dyn_cast<StoreInst>(&SIRef);
+                                            if (!SI)
+                                                continue;
+                                            const Value *StorePtr =
+                                                SI->getPointerOperand();
+                                            if (!StorePtr)
+                                                continue;
+                                            if (StorePtr->stripPointerCasts() !=
+                                                AnchorPtr)
+                                                continue;
+                                            if (isa<ConstantInt>(
+                                                    stripNoopIntCasts(
+                                                        SI->getValueOperand())))
+                                                return true;
+                                        }
+                                        return false;
+                                    };
+
+                                    // 中文注释：两侧都可达call时，优先识别“某侧先把同槽位重定义为常量”的模式。
+                                    // 这类分支上比较条件主要约束的是“未被重定义”的另一侧原值。
+                                    const bool TStoreConst =
+                                        blockStoresConstToAnchor(
+                                            BI->getSuccessor(0));
+                                    const bool FStoreConst =
+                                        blockStoresConstToAnchor(
+                                            BI->getSuccessor(1));
+                                    if (TStoreConst ^ FStoreConst) {
+                                        PolarityKnown = true;
+                                        TrueEdgeToTarget = !TStoreConst;
+                                    }
+                                }
+                                if (!PolarityKnown) {
                                     // 中文注释：两侧都可达时，允许“直接命中call所在块”的一侧作为极性判定。
                                     const bool TDirect = BI->getSuccessor(0) == CallBB;
                                     const bool FDirect = BI->getSuccessor(1) == CallBB;
