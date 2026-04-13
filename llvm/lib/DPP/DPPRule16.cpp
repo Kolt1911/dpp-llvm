@@ -832,6 +832,13 @@ static IntUseConstraintInfo16 analyzeConstraintForUse(
     if (!svfg)
         return Info;
 
+    const Instruction *UseInst = Use.Inst;
+    const Function *UseFunc = UseInst ? UseInst->getFunction() : nullptr;
+    unsigned RawAtomCount = 0;
+    unsigned NormalizedAtomCount = 0;
+    unsigned DroppedNoiseAtomCount = 0;
+    unsigned DroppedDuplicateAtomCount = 0;
+
     auto IsPhiNodeKind = [](const VFGNode *N) -> bool {
         if (!N)
             return false;
@@ -1017,6 +1024,44 @@ static IntUseConstraintInfo16 analyzeConstraintForUse(
         return true;
     };
 
+    auto detectCmpSideForAnchorValue = [&](const ICmpInst *IC, const Value *Anchor,
+                                           bool &CurrentOnLHS,
+                                           bool &CurrentOnRHS) -> bool {
+        auto extractLoadPointerBase = [&](const Value *V) -> const Value * {
+            if (!V)
+                return nullptr;
+            const Value *Base = stripNoopIntCasts(V);
+            const auto *LI = dyn_cast_or_null<LoadInst>(Base);
+            if (!LI)
+                return nullptr;
+            const Value *Ptr = LI->getPointerOperand();
+            return Ptr ? Ptr->stripPointerCasts() : nullptr;
+        };
+        auto sameValue = [&](const Value *A, const Value *B) -> bool {
+            if (!A || !B)
+                return false;
+            if (A == B)
+                return true;
+            const Value *ABase = stripNoopIntCasts(A);
+            const Value *BBase = stripNoopIntCasts(B);
+            if (ABase && BBase && ABase == BBase)
+                return true;
+            // 中文注释：跨函数参数场景常见“同一槽位多次load形成不同SSA值”，
+            // 这里按load指针基址补齐同源判定，避免只看SSA导致约束丢失。
+            const Value *APtr = extractLoadPointerBase(A);
+            const Value *BPtr = extractLoadPointerBase(B);
+            return APtr && BPtr && APtr == BPtr;
+        };
+        CurrentOnLHS = sameValue(IC->getOperand(0), Anchor);
+        CurrentOnRHS = sameValue(IC->getOperand(1), Anchor);
+        if (!CurrentOnLHS && !CurrentOnRHS)
+            return false;
+        // 中文注释：若锚点值同时在两侧出现（如x==x），无法稳定提取上下界，直接跳过。
+        if (CurrentOnLHS && CurrentOnRHS)
+            return false;
+        return true;
+    };
+
     auto deriveBoundFromPredicate = [&](CmpInst::Predicate Pred,
                                         bool CurrentOnLHS, bool CurrentOnRHS,
                                         bool &IsSignedCmp, bool &IsUnsignedCmp,
@@ -1128,18 +1173,384 @@ static IntUseConstraintInfo16 analyzeConstraintForUse(
         }
     };
 
+    auto collectInterprocAtomsFromParamTransferDef =
+        [&](unsigned CurrentDefNodeID, const StoreInst *DefStore) {
+        if (!DefStore)
+            return;
+
+        // 中文注释：参数搬运store的value若是callee形参，则把该形参映射回caller实参做跨函数约束抽取。
+        const Value *StoredV = stripNoopIntCasts(DefStore->getValueOperand());
+        const auto *FormalArg = dyn_cast_or_null<Argument>(StoredV);
+        if (!FormalArg)
+            return;
+        const Function *CalleeF = FormalArg->getParent();
+        if (!CalleeF)
+            return;
+        const unsigned ArgNo = FormalArg->getArgNo();
+
+        DenseSet<uint64_t> SeenNormalizedAtoms;
+        for (const User *FU : CalleeF->users()) {
+            const auto *CB = dyn_cast<CallBase>(FU);
+            if (!CB)
+                continue;
+            const Value *CalledV = CB->getCalledOperand();
+            const auto *CalledF = CalledV
+                                      ? dyn_cast_or_null<Function>(
+                                            CalledV->stripPointerCasts())
+                                      : nullptr;
+            if (CalledF != CalleeF)
+                continue;
+            if (ArgNo >= CB->arg_size())
+                continue;
+
+            const Value *ActualArg = stripNoopIntCasts(CB->getArgOperand(ArgNo));
+            if (!ActualArg || !isIntLikeType(ActualArg->getType()))
+                continue;
+
+            const Function *CallerF = CB->getFunction();
+            if (!CallerF)
+                continue;
+            DominatorTree *CallerDT = getOrCreateDominatorTree(CallerF);
+            const BasicBlock *CallBB = CB->getParent();
+            if (!CallBB)
+                continue;
+
+            for (const BasicBlock &BB : *CallerF) {
+                for (const Instruction &I : BB) {
+                    const auto *IC = dyn_cast<ICmpInst>(&I);
+                    if (!IC)
+                        continue;
+
+                    bool CurrentOnLHS = false, CurrentOnRHS = false;
+                    if (!detectCmpSideForAnchorValue(IC, ActualArg, CurrentOnLHS,
+                                                     CurrentOnRHS))
+                        continue;
+
+                    llvm::SmallVector<const Instruction *, 4> Branches;
+                    collectControlBranchesForCmp(IC, Branches);
+                    if (Branches.empty())
+                        continue;
+
+                    const VFGNode *CmpNode = getVFGNodeFromValueSafe(svfg, IC);
+                    const unsigned CmpNodeID = CmpNode ? CmpNode->getId() : 0;
+
+                    for (const Instruction *BrI : Branches) {
+                        ++RawAtomCount;
+                        bool PolarityKnown = false;
+                        bool TrueEdgeToTarget = false;
+                        if (const auto *BI = dyn_cast<BranchInst>(BrI)) {
+                            if (BI->isConditional()) {
+                                bool TReach = cfgReachable(BI->getSuccessor(0), CallBB);
+                                bool FReach = cfgReachable(BI->getSuccessor(1), CallBB);
+                                if (!(TReach || FReach)) {
+                                    ++DroppedNoiseAtomCount;
+                                    continue;
+                                }
+                                if (TReach ^ FReach) {
+                                    PolarityKnown = true;
+                                    TrueEdgeToTarget = TReach;
+                                } else {
+                                    // 中文注释：两侧都可达时，允许“直接命中call所在块”的一侧作为极性判定。
+                                    const bool TDirect = BI->getSuccessor(0) == CallBB;
+                                    const bool FDirect = BI->getSuccessor(1) == CallBB;
+                                    if (TDirect ^ FDirect) {
+                                        PolarityKnown = true;
+                                        TrueEdgeToTarget = TDirect;
+                                    }
+                                }
+                            }
+                        }
+                        if (!PolarityKnown) {
+                            ++DroppedNoiseAtomCount;
+                            continue;
+                        }
+
+                        CmpInst::Predicate EffectivePred = IC->getPredicate();
+                        // 中文注释：这里分析的是“到达callsite时成立的条件”，极性与Def->Target分支语义相反。
+                        if (!TrueEdgeToTarget)
+                            EffectivePred = CmpInst::getInversePredicate(IC->getPredicate());
+
+                        bool IsSignedCmp = false, IsUnsignedCmp = false;
+                        bool IsUpperBound = false, IsLowerBound = false;
+                        deriveBoundFromPredicate(EffectivePred, CurrentOnLHS,
+                                                 CurrentOnRHS, IsSignedCmp,
+                                                 IsUnsignedCmp, IsUpperBound,
+                                                 IsLowerBound);
+
+                        // 中文注释：eq/ne不提供上下界语义，按噪声丢弃。
+                        if (!IsUpperBound && !IsLowerBound) {
+                            ++DroppedNoiseAtomCount;
+                            continue;
+                        }
+
+                        uint64_t NormKey = 1469598103934665603ULL;
+                        auto Mix = [&](uint64_t V) {
+                            NormKey ^= V + 0x9e3779b97f4a7c15ULL +
+                                       (NormKey << 6) + (NormKey >> 2);
+                        };
+                        Mix(UseIndex);
+                        Mix(static_cast<uint64_t>(UseKind));
+                        Mix(CurrentDefNodeID);
+                        Mix(CmpNodeID);
+                        Mix(reinterpret_cast<uintptr_t>(BrI));
+                        Mix(reinterpret_cast<uintptr_t>(CB));
+                        Mix(static_cast<uint64_t>(EffectivePred));
+                        if (!SeenNormalizedAtoms.insert(NormKey).second) {
+                            ++DroppedDuplicateAtomCount;
+                            continue;
+                        }
+                        ++NormalizedAtomCount;
+
+                        bool Dom = false;
+                        if (CallerDT)
+                            Dom = CallerDT->dominates(BrI->getParent(), CallBB);
+
+                        DefConstraintAtom16 DAtom;
+                        DAtom.UseKind = UseKind;
+                        DAtom.UseIndex = UseIndex;
+                        DAtom.CurrentDefNodeID = CurrentDefNodeID;
+                        DAtom.PhiNodeID = 0; // 中文注释：跨函数参数约束没有mssaphi，使用0标识“无phi场景”。
+                        DAtom.TargetIncomingDefNodeID = CurrentDefNodeID;
+                        DAtom.CmpNodeID = CmpNodeID;
+                        DAtom.CmpInst = IC;
+                        DAtom.BranchInst = BrI;
+                        DAtom.CurrentOnLHS = CurrentOnLHS;
+                        DAtom.CurrentOnRHS = CurrentOnRHS;
+                        DAtom.IsSignedCmp = IsSignedCmp;
+                        DAtom.IsUnsignedCmp = IsUnsignedCmp;
+                        DAtom.IsUpperBound = IsUpperBound;
+                        DAtom.IsLowerBound = IsLowerBound;
+                        const Value *OtherOp = nullptr;
+                        if (CurrentOnLHS && !CurrentOnRHS)
+                            OtherOp = stripNoopIntCasts(IC->getOperand(1));
+                        else if (!CurrentOnLHS && CurrentOnRHS)
+                            OtherOp = stripNoopIntCasts(IC->getOperand(0));
+                        DAtom.OtherIsConstant = OtherOp && isa<ConstantInt>(OtherOp);
+                        if (const auto *CI = dyn_cast_or_null<ConstantInt>(OtherOp)) {
+                            DAtom.OtherHasConstInt = true;
+                            DAtom.OtherConstSigned = CI->getSExtValue();
+                        }
+                        DAtom.OtherIsTainted =
+                            OtherOp && isIntLikeType(OtherOp->getType()) &&
+                            isIntValueTainted(OtherOp, TaintedIntValues);
+                        DAtom.TargetIncomingConstStore = false;
+                        DAtom.TargetIncomingTaintedNonConst = false;
+                        DAtom.TargetIncomingUnknownNonConst = false;
+                        DAtom.TargetIncomingParamTransfer = true;
+                        DAtom.PolarityKnown = PolarityKnown;
+                        DAtom.TrueEdgeToTarget = TrueEdgeToTarget;
+                        DAtom.DominatesUse = Dom;
+                        DAtom.FunctionName = CallerF->getName().str();
+                        if (UseInst && UseInst->getFunction())
+                            DAtom.UseFunctionName = UseInst->getFunction()->getName().str();
+                        DAtom.DebugLoc = getDebugLocStr(IC);
+                        OutDefAtoms.push_back(std::move(DAtom));
+
+                        IntConstraintEvidence16 Ev;
+                        Ev.UseKind = UseKind;
+                        Ev.UseIndex = UseIndex;
+                        Ev.CmpNodeID = CmpNodeID;
+                        Ev.UseInst = UseInst;
+                        Ev.CmpInst = IC;
+                        Ev.BranchInst = BrI;
+                        Ev.IsUpperBound = IsUpperBound;
+                        Ev.DominatesUse = Dom;
+                        Ev.IsCrossFunction = true;
+                        Ev.HasCallGraphPath = true;
+                        Ev.Distance = 1;
+                        Ev.FunctionName = CallerF->getName().str();
+                        if (UseInst && UseInst->getFunction())
+                            Ev.UseFunctionName = UseInst->getFunction()->getName().str();
+                        Ev.DebugLoc = getDebugLocStr(IC);
+                        OutEvidence.push_back(std::move(Ev));
+
+                        Info.HasCmpEvidence = true;
+                        if (IsUpperBound)
+                            Info.HasUpperBoundCmp = true;
+                        Info.HasControlBranch = true;
+                        if (Dom)
+                            Info.HasDominatingBranch = true;
+                        Info.HasInterprocEvidence = true;
+                        ++Info.EvidenceCount;
+                    }
+                }
+            }
+        }
+    };
+
+    auto collectIntraNoPhiAtomsForDef = [&](const VFGNode *CurrentDefNode) {
+        if (!CurrentDefNode || !UseInst)
+            return;
+        if (!UseFunc)
+            return;
+        DominatorTree *LocalDT = getOrCreateDominatorTree(UseFunc);
+        if (!LocalDT)
+            return;
+
+        DenseSet<uint64_t> SeenNormalizedAtoms;
+        llvm::SmallVector<const VFGNode *, 32> CmpForward;
+        collectForwardCmpFromDef(CurrentDefNode, CmpForward);
+        const BasicBlock *UseBB = UseInst->getParent();
+        if (!UseBB)
+            return;
+
+        for (const VFGNode *CmpNode : CmpForward) {
+            const auto *CmpInst = dyn_cast_or_null<Instruction>(getNodeValue(CmpNode));
+            const auto *IC = dyn_cast_or_null<ICmpInst>(CmpInst);
+            if (!IC)
+                continue;
+
+            bool CurrentOnLHS = false, CurrentOnRHS = false;
+            if (!detectCmpSideForCurrentDef(IC, CurrentDefNode, CurrentOnLHS,
+                                            CurrentOnRHS))
+                continue;
+
+            llvm::SmallVector<const Instruction *, 4> Branches;
+            collectControlBranchesForCmp(CmpInst, Branches);
+            if (Branches.empty())
+                continue;
+
+            for (const Instruction *BrI : Branches) {
+                ++RawAtomCount;
+                bool PolarityKnown = false;
+                bool TrueEdgeToTarget = false;
+                if (const auto *BI = dyn_cast<BranchInst>(BrI)) {
+                    if (BI->isConditional()) {
+                        bool TReach = cfgReachable(BI->getSuccessor(0), UseBB);
+                        bool FReach = cfgReachable(BI->getSuccessor(1), UseBB);
+                        if (!(TReach || FReach)) {
+                            ++DroppedNoiseAtomCount;
+                            continue;
+                        }
+                        if (TReach ^ FReach) {
+                            PolarityKnown = true;
+                            TrueEdgeToTarget = TReach;
+                        } else {
+                            const bool TDirect = BI->getSuccessor(0) == UseBB;
+                            const bool FDirect = BI->getSuccessor(1) == UseBB;
+                            if (TDirect ^ FDirect) {
+                                PolarityKnown = true;
+                                TrueEdgeToTarget = TDirect;
+                            }
+                        }
+                    }
+                }
+                if (!PolarityKnown) {
+                    ++DroppedNoiseAtomCount;
+                    continue;
+                }
+
+                CmpInst::Predicate EffectivePred = IC->getPredicate();
+                // 中文注释：函数内无phi场景直接对“到达use时成立”的谓词求边界。
+                if (!TrueEdgeToTarget)
+                    EffectivePred = CmpInst::getInversePredicate(IC->getPredicate());
+
+                bool IsSignedCmp = false, IsUnsignedCmp = false;
+                bool IsUpperBound = false, IsLowerBound = false;
+                deriveBoundFromPredicate(EffectivePred, CurrentOnLHS, CurrentOnRHS,
+                                         IsSignedCmp, IsUnsignedCmp, IsUpperBound,
+                                         IsLowerBound);
+                if (!IsUpperBound && !IsLowerBound) {
+                    ++DroppedNoiseAtomCount;
+                    continue;
+                }
+
+                uint64_t NormKey = 1469598103934665603ULL;
+                auto Mix = [&](uint64_t V) {
+                    NormKey ^= V + 0x9e3779b97f4a7c15ULL + (NormKey << 6) + (NormKey >> 2);
+                };
+                Mix(UseIndex);
+                Mix(static_cast<uint64_t>(UseKind));
+                Mix(CurrentDefNode->getId());
+                Mix(CmpNode->getId());
+                Mix(reinterpret_cast<uintptr_t>(BrI));
+                Mix(static_cast<uint64_t>(EffectivePred));
+                if (!SeenNormalizedAtoms.insert(NormKey).second) {
+                    ++DroppedDuplicateAtomCount;
+                    continue;
+                }
+                ++NormalizedAtomCount;
+
+                bool Dom = LocalDT->dominates(BrI->getParent(), UseBB);
+
+                DefConstraintAtom16 DAtom;
+                DAtom.UseKind = UseKind;
+                DAtom.UseIndex = UseIndex;
+                DAtom.CurrentDefNodeID = CurrentDefNode->getId();
+                DAtom.PhiNodeID = 0;
+                DAtom.TargetIncomingDefNodeID = CurrentDefNode->getId();
+                DAtom.CmpNodeID = CmpNode->getId();
+                DAtom.CmpInst = CmpInst;
+                DAtom.BranchInst = BrI;
+                DAtom.CurrentOnLHS = CurrentOnLHS;
+                DAtom.CurrentOnRHS = CurrentOnRHS;
+                DAtom.IsSignedCmp = IsSignedCmp;
+                DAtom.IsUnsignedCmp = IsUnsignedCmp;
+                DAtom.IsUpperBound = IsUpperBound;
+                DAtom.IsLowerBound = IsLowerBound;
+                const Value *OtherOp = nullptr;
+                if (CurrentOnLHS && !CurrentOnRHS)
+                    OtherOp = stripNoopIntCasts(IC->getOperand(1));
+                else if (!CurrentOnLHS && CurrentOnRHS)
+                    OtherOp = stripNoopIntCasts(IC->getOperand(0));
+                DAtom.OtherIsConstant = OtherOp && isa<ConstantInt>(OtherOp);
+                if (const auto *CI = dyn_cast_or_null<ConstantInt>(OtherOp)) {
+                    DAtom.OtherHasConstInt = true;
+                    DAtom.OtherConstSigned = CI->getSExtValue();
+                }
+                DAtom.OtherIsTainted =
+                    OtherOp && isIntLikeType(OtherOp->getType()) &&
+                    isIntValueTainted(OtherOp, TaintedIntValues);
+                DAtom.TargetIncomingConstStore = false;
+                DAtom.TargetIncomingTaintedNonConst = false;
+                DAtom.TargetIncomingUnknownNonConst = false;
+                DAtom.TargetIncomingParamTransfer = false;
+                DAtom.PolarityKnown = PolarityKnown;
+                DAtom.TrueEdgeToTarget = TrueEdgeToTarget;
+                DAtom.DominatesUse = Dom;
+                if (CmpInst && CmpInst->getFunction())
+                    DAtom.FunctionName = CmpInst->getFunction()->getName().str();
+                if (UseInst && UseInst->getFunction())
+                    DAtom.UseFunctionName = UseInst->getFunction()->getName().str();
+                DAtom.DebugLoc = getDebugLocStr(CmpInst);
+                OutDefAtoms.push_back(std::move(DAtom));
+
+                IntConstraintEvidence16 Ev;
+                Ev.UseKind = UseKind;
+                Ev.UseIndex = UseIndex;
+                Ev.CmpNodeID = CmpNode->getId();
+                Ev.UseInst = UseInst;
+                Ev.CmpInst = CmpInst;
+                Ev.BranchInst = BrI;
+                Ev.IsUpperBound = IsUpperBound;
+                Ev.DominatesUse = Dom;
+                Ev.IsCrossFunction = false;
+                Ev.HasCallGraphPath = true;
+                Ev.Distance = 0;
+                if (CmpInst && CmpInst->getFunction())
+                    Ev.FunctionName = CmpInst->getFunction()->getName().str();
+                if (UseInst && UseInst->getFunction())
+                    Ev.UseFunctionName = UseInst->getFunction()->getName().str();
+                Ev.DebugLoc = getDebugLocStr(CmpInst);
+                OutEvidence.push_back(std::move(Ev));
+
+                Info.HasCmpEvidence = true;
+                if (IsUpperBound)
+                    Info.HasUpperBoundCmp = true;
+                Info.HasControlBranch = true;
+                if (Dom)
+                    Info.HasDominatingBranch = true;
+                ++Info.EvidenceCount;
+            }
+        }
+    };
+
     llvm::SmallVector<unsigned, 8> UseDefNodeIDs;
     collectUseDefNodeIDs(UseDefNodeIDs);
     if (UseDefNodeIDs.empty())
         return Info;
 
-    const Instruction *UseInst = Use.Inst;
-    const Function *UseFunc = UseInst ? UseInst->getFunction() : nullptr;
     DominatorTree *UseDT = getOrCreateDominatorTree(UseFunc);
-    unsigned RawAtomCount = 0;
-    unsigned NormalizedAtomCount = 0;
-    unsigned DroppedNoiseAtomCount = 0;
-    unsigned DroppedDuplicateAtomCount = 0;
 
     for (unsigned DefNodeID : UseDefNodeIDs) {
         const VFGNode *CurrentDefNode = svfg->getSVFGNode(DefNodeID);
@@ -1163,8 +1574,17 @@ static IntUseConstraintInfo16 analyzeConstraintForUse(
 
         llvm::SmallVector<const VFGNode *, 8> DirectPhiNodes;
         collectDirectPhiSuccessors(CurrentDefNode, DirectPhiNodes);
-        if (DirectPhiNodes.empty())
+        // 中文注释：跨函数闭环：参数搬运定义不论是否有本地phi，都先叠加caller侧约束。
+        if (DefFact.IsParamTransfer) {
+            const auto *DefStore = dyn_cast_or_null<StoreInst>(DefFact.DefInst);
+            collectInterprocAtomsFromParamTransferDef(CurrentDefNode->getId(),
+                                                      DefStore);
+        }
+        if (DirectPhiNodes.empty()) {
+            // 中文注释：无phi的普通定义同样可能受if分支约束（如if(cond){alloc/use}），需在函数内提原子。
+            collectIntraNoPhiAtomsForDef(CurrentDefNode);
             continue;
+        }
 
         DenseSet<uint64_t> SeenNormalizedAtoms;
         for (const VFGNode *PhiNode : DirectPhiNodes) {
@@ -1633,7 +2053,8 @@ static IntRangeSummary16 synthesizeRangeSummaryForUse(
                 for (const DefConstraintAtom16 *AP : UseAtoms) {
                     if (!AP)
                         continue;
-                    if (AP->PhiNodeID != L.PhiNodeID)
+                    // 中文注释：允许phi=0（跨函数参数约束）参与当前incoming区间，完成跨函数闭环叠加。
+                    if (AP->PhiNodeID != L.PhiNodeID && AP->PhiNodeID != 0)
                         continue;
                     if (AP->CurrentDefNodeID != IncomingDefID)
                         continue;
@@ -1676,6 +2097,67 @@ static IntRangeSummary16 synthesizeRangeSummaryForUse(
             } else {
                 ++R.UnknownIncomingCount;
                 R.HasPhiIncomingWithoutConstraint = true;
+            }
+        }
+    }
+
+    // 中文注释：跨函数约束兜底——当没有phi链路（例如形参直接传入callee）时，
+    // 按“当前定义节点”聚合约束原子生成区间，避免因无mssaphi而丢失边界信息。
+    if (R.PhiIncomingCount == 0 && !UseAtoms.empty()) {
+        DenseSet<unsigned> SeenDefs;
+        for (const DefConstraintAtom16 *AP : UseAtoms) {
+            if (!AP)
+                continue;
+            const unsigned DefID = AP->CurrentDefNodeID;
+            if (DefID == 0 || !SeenDefs.insert(DefID).second)
+                continue;
+
+            ++R.PhiIncomingCount;
+            IntInterval16 I;
+            bool Known = false;
+            bool HasAnyBound = false;
+            for (const DefConstraintAtom16 *BP : UseAtoms) {
+                if (!BP || BP->CurrentDefNodeID != DefID)
+                    continue;
+                if (BP->IsLowerBound) {
+                    HasAnyBound = true;
+                    if (BP->OtherHasConstInt) {
+                        bool Strict = false;
+                        if (const auto *BIC = dyn_cast_or_null<ICmpInst>(BP->CmpInst))
+                            Strict = CmpInst::isStrictPredicate(BIC->getPredicate());
+                        applyLowerBoundToInterval(I, BP->OtherConstSigned, Strict);
+                        Known = true;
+                    } else {
+                        I.HasLower = true;
+                        I.LowerConstKnown = false;
+                        Known = true;
+                    }
+                }
+                if (BP->IsUpperBound) {
+                    HasAnyBound = true;
+                    if (BP->OtherHasConstInt) {
+                        bool Strict = false;
+                        if (const auto *BIC = dyn_cast_or_null<ICmpInst>(BP->CmpInst))
+                            Strict = CmpInst::isStrictPredicate(BIC->getPredicate());
+                        applyUpperBoundToInterval(I, BP->OtherConstSigned, Strict);
+                        Known = true;
+                    } else {
+                        I.HasUpper = true;
+                        I.UpperConstKnown = false;
+                        Known = true;
+                    }
+                }
+            }
+
+            if (Known && isBottomInterval(I))
+                I.IsBottom = true;
+            if (Known && !I.IsBottom) {
+                R.IncomingIntervals.push_back(I);
+            } else {
+                if (HasAnyBound || DefID != 0) {
+                    ++R.UnknownIncomingCount;
+                    R.HasPhiIncomingWithoutConstraint = true;
+                }
             }
         }
     }
