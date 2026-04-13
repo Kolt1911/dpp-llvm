@@ -2296,7 +2296,8 @@ static IntRangeSummary16 synthesizeRangeSummaryForUse(
     if (R.LowerBoundFromConst) {
         if (R.EnvelopeLowerConst > 0)
             R.LowerBoundNonNegative = true;
-        else if (R.EnvelopeLowerConst == 0 && !R.EnvelopeLowerStrict)
+        else if (R.EnvelopeLowerConst == 0)
+            // 中文注释：无论是[0,...)还是(0,...)，都能保证取值非负。
             R.LowerBoundNonNegative = true;
     }
     R.HasStableBoundPair =
@@ -2492,10 +2493,18 @@ static bool hasBoundMitigableSemanticRisk(const IntOverflowSemantic16 &Semantic)
 static bool isStrongBoundMitigationForUse(const IntTaintUseInfo16 &Use,
                                           const IntRangeSummary16 &Range) {
     (void)Use;
-    // 中文注释：MVP版本要求上下界都存在，且下界非负、支配证据充分，避免误把弱约束当作消解证据。
+    // 中文注释：MVP版本要求上下界都存在且下界非负，避免误把弱约束当作消解证据。
     if (!Range.HasLowerBound || !Range.HasUpperBound)
         return false;
     if (!Range.LowerBoundNonNegative)
+        return false;
+    // 中文注释：上下界必须是常量，才能可靠消解符号混用类语义风险。
+    if (!Range.EnvelopeLowerConstKnown || !Range.EnvelopeUpperConstKnown)
+        return false;
+    // 中文注释：边界跨度过大时不做语义风险消解，避免把“宽区间”误当安全区间。
+    if (Range.EnvelopeUpperConst < Range.EnvelopeLowerConst)
+        return false;
+    if (Range.EnvelopeUpperConst - Range.EnvelopeLowerConst > 4096)
         return false;
     // 中文注释：存在非常量incoming时禁止“强边界消解”，避免把不确定分支误当安全。
     if (Range.HasTaintedNonConstIncoming || Range.HasUnknownNonConstIncoming)
@@ -2503,6 +2512,9 @@ static bool isStrongBoundMitigationForUse(const IntTaintUseInfo16 &Use,
     if (Range.HasOnlyWeakBounds || Range.HasPhiIncomingWithoutConstraint ||
         Range.HasTaintedOtherOperand)
         return false;
+    // 中文注释：定义驱动+phi场景下，成对稳定边界可以替代“两个支配约束”的刚性要求。
+    if (Range.HasStableBoundPair)
+        return true;
     return Range.DominatingBoundCount >= 2;
 }
 
