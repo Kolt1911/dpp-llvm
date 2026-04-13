@@ -290,6 +290,8 @@ DPPAnalysis::Result DPPAnalysis::run(Module &M, AnalysisManager<Module> &AM) {
         errs() << ruleNum << ":: " << totalDataPointers.size() << "(" << totalDataObjects << ") "
                << Rule16Set.size() << "(" << Rule16Result.PrioritizedPtrMap.size() << ") "
                << "\n";
+        // 中文注释：将Rule16详细分析结果直接输出到终端，便于与被分析程序逐行对照。
+        Rule16Result.print(errs());
     }
     // 规则17：规则1的第二份副本，后续用于“长度/偏移等整数污点变量”扩展。
     else if (ruleNum.compare("rule17") == 0) {
